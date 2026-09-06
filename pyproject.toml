@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "packetdt"
+version = "0.1.0"
+description = "Decision-tree evaluation and state synthesis for programmable data planes"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=2.0,<3",
+    "pandas>=2.2,<4",
+    "PyYAML>=6,<7",
+    "scikit-learn>=1.5,<2",
+]
+
+[project.scripts]
+packetdt = "packetdt.main:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]

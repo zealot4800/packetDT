@@ -1,11 +1,9 @@
-.agents/*
-.codex/*
-dataset/
-logs/
-results/
-models/
-papers/
-.venv/
+/.venv/
 __pycache__/
 *.py[cod]
+/dataset/
+/logs/
+/models/
+/results/
+/papers/
 .DS_Store
