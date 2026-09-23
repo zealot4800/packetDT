@@ -27,7 +27,7 @@ from .resources import (
 )
 from .scaling import AllocationResult, sample_indices, two_choice_allocation
 from .splidt import SpliDT
-from .statedt import StateDT
+from .packetdt import PacketDT
 from .tree import fit_tree, remove_auxiliary_csvs, select_top_k_features, write_metrics_rows
 
 
@@ -64,7 +64,7 @@ def run_flow_count_metrics(config: ExperimentConfig) -> list[Path]:
         _evaluate_netbeacon,
         _evaluate_adaflow,
         _evaluate_leo,
-        _evaluate_statedt,
+        _evaluate_packetdt,
     ]
     for builder in builders:
         try:
@@ -101,7 +101,7 @@ def _model_metrics_output_paths(config: ExperimentConfig) -> dict[str, Path]:
         "netbeacon": base / "netbeacon" / "metrics.csv",
         "adaflow": base / "adaflow" / "metrics.csv",
         "leo": base / "leo" / "metrics.csv",
-        "statedt": base / "statedt" / "metrics.csv",
+        "packetdt": base / "packetdt" / "metrics.csv",
     }
 
 
@@ -263,20 +263,20 @@ def _evaluate_leo(config: ExperimentConfig) -> ModelEvaluation:
     )
 
 
-def _evaluate_statedt(config: ExperimentConfig) -> ModelEvaluation:
+def _evaluate_packetdt(config: ExperimentConfig) -> ModelEvaluation:
     split = load_full_flow_dataset(config.dataset)
-    statedt = StateDT(config)
-    evaluated = statedt.evaluate(split)
+    packetdt = PacketDT(config)
+    evaluated = packetdt.evaluate(split)
 
     return ModelEvaluation(
-        key="statedt",
-        label="StateDT",
+        key="packetdt",
+        label="PacketDT",
         y_true=_string_array(split.y_test),
         predictions=_string_array(evaluated.predictions),
         train_majority_label=_majority_label(split.y_train),
         resources=evaluated.resources,
         max_depth=evaluated.trained.model.get_depth(),
-        num_features=len(evaluated.trained.features),
+        num_features=len(evaluated.trained.compiled.feature_specs),
         num_partitions=1,
         stateful=True,
     )
@@ -408,6 +408,8 @@ def _row_for_population(
 
 def _resource_columns(resources: ResourceReport) -> dict[str, Any]:
     return {
+        "tree_nodes": _blank_if_none(resources.tree_nodes),
+        "num_thresholds": _blank_if_none(resources.num_thresholds),
         "feature_state_bits": _blank_if_none(resources.feature_state_bits),
         "metadata_bits": _blank_if_none(resources.metadata_bits),
         "logical_entry_bits": _blank_if_none(resources.logical_entry_bits),
@@ -423,6 +425,7 @@ def _resource_columns(resources: ResourceReport) -> dict[str, Any]:
         "register_words_per_flow": _blank_if_none(resources.register_words_per_flow),
         "within_tcam_capacity": resources.within_tcam_capacity,
         "within_stage_budget": resources.within_stage_budget,
+        "within_backend_limits": resources.within_backend_limits,
         "target_feasible": resources.target_feasible,
     }
 
@@ -439,9 +442,7 @@ def _label_ids(y_true: np.ndarray, predictions: np.ndarray, fallback_label: str)
 
 
 def _fallback_label(config: ExperimentConfig, evaluation: ModelEvaluation) -> str:
-    if not evaluation.stateful or config.statedt.fallback == "majority_class":
-        return evaluation.train_majority_label
-    return "__NO_PREDICTION__"
+    return evaluation.train_majority_label
 
 
 def _encode_labels(values: np.ndarray, label_ids: dict[str, int]) -> np.ndarray:

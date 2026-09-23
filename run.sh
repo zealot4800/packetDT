@@ -37,8 +37,6 @@ if [[ "$COMMAND" == "all-flows" ]]; then
     fi
   done
   exit "$RUN_STATUS"
-elif [[ "$COMMAND" == "example" ]]; then
-  "$PYTHON_BIN" -m packetdt.main example
 else
   CONFIG="${2:-configs/datasets/cic_ids_2017.yaml}"
   "$PYTHON_BIN" -m packetdt.main "$COMMAND" --config "$CONFIG"

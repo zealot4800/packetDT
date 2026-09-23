@@ -1,9 +1,9 @@
 #include <core.p4>
 #include <v1model.p4>
-#include "../common/statedt_headers.p4"
-#include "../common/statedt_model.p4inc"
-#include "../common/statedt_layout.p4inc"
-#include "../common/statedt_entry_type.p4inc"
+#include "../common/packetdt_headers.p4"
+#include "../common/packetdt_model.p4inc"
+#include "../common/packetdt_layout.p4inc"
+#include "../common/packetdt_entry_type.p4inc"
 
 const bit<32> FLOW_BANK_SIZE = 32w32768;
 
@@ -21,11 +21,11 @@ struct metadata_t {
     bit<1> state_valid;
     bit<2> state_status;
     bit<8> class_id;
-    statedt_entry_t state;
+    packetdt_entry_t state;
     flow_features_t features;
 }
 
-parser StateDTParser(
+parser PacketDTParser(
         packet_in packet,
         out headers_t hdr,
         inout metadata_t meta,
@@ -58,22 +58,22 @@ parser StateDTParser(
     }
 }
 
-control StateDTVerifyChecksum(
+control PacketDTVerifyChecksum(
         inout headers_t hdr,
         inout metadata_t meta) {
     apply { }
 }
 
-control StateDTIngress(
+control PacketDTIngress(
         inout headers_t hdr,
         inout metadata_t meta,
         inout standard_metadata_t standard_metadata) {
-    register<statedt_entry_t>(FLOW_BANK_SIZE) flow_bank0;
-    register<statedt_entry_t>(FLOW_BANK_SIZE) flow_bank1;
-    counter(1, CounterType.packets) statedt_allocations;
-    counter(1, CounterType.packets) statedt_fingerprint_mismatches;
-    counter(1, CounterType.packets) statedt_collisions;
-    counter(1, CounterType.packets) statedt_fallbacks;
+    register<packetdt_entry_t>(FLOW_BANK_SIZE) flow_bank0;
+    register<packetdt_entry_t>(FLOW_BANK_SIZE) flow_bank1;
+    counter(1, CounterType.packets) packetdt_allocations;
+    counter(1, CounterType.packets) packetdt_fingerprint_mismatches;
+    counter(1, CounterType.packets) packetdt_collisions;
+    counter(1, CounterType.packets) packetdt_fallbacks;
 
     action set_class(bit<8> class_id) {
         meta.class_id = class_id;
@@ -91,10 +91,10 @@ control StateDTIngress(
         actions = {
             set_class;
         }
-        size = STATEDT_RULE_COUNT;
+        size = PACKETDT_RULE_COUNT;
         default_action = set_class(CLASS_BENIGN);
         const entries = {
-#include "../common/statedt_entries.p4inc"
+#include "../common/packetdt_entries.p4inc"
         }
     }
 
@@ -138,11 +138,11 @@ control StateDTIngress(
             meta.packet_length = hdr.udp.length - 8;
         }
 
-#include "../common/statedt_unpack_features.p4inc"
+#include "../common/packetdt_unpack_features.p4inc"
 
         // Maximum features store threshold-region identifiers, not concrete
         // packet lengths. The model-specific encoder is compiler generated.
-#include "../common/statedt_update_packet_max.p4inc"
+#include "../common/packetdt_update_packet_max.p4inc"
         if (incoming_region > meta.features.packet_length_max) {
             meta.features.packet_length_max = incoming_region;
         }
@@ -164,7 +164,7 @@ control StateDTIngress(
                 meta.features.total_fwd_length = (bit<16>) total;
             }
             incoming_region = 0;
-#include "../common/statedt_update_fwd_packet_max.p4inc"
+#include "../common/packetdt_update_fwd_packet_max.p4inc"
             if (incoming_region > meta.features.fwd_packet_length_max) {
                 meta.features.fwd_packet_length_max = incoming_region;
             }
@@ -172,57 +172,57 @@ control StateDTIngress(
             meta.features.total_bwd_packets = meta.features.total_bwd_packets + 1;
         }
 
-#include "../common/statedt_pack_features.p4inc"
+#include "../common/packetdt_pack_features.p4inc"
     }
 
     action try_bank0() {
         flow_bank0.read(meta.state, meta.index0);
-        if (meta.state[STATEDT_VALID_BIT:STATEDT_VALID_BIT] == 0) {
+        if (meta.state[PACKETDT_VALID_BIT:PACKETDT_VALID_BIT] == 0) {
             meta.state = 0;
-            meta.state[STATEDT_VALID_BIT:STATEDT_VALID_BIT] = 1;
-            meta.state[STATEDT_DIRECTION_BIT:STATEDT_DIRECTION_BIT] = meta.packet_low_to_high;
-            meta.state[STATEDT_FINGERPRINT_MSB:STATEDT_FINGERPRINT_LSB] = meta.fingerprint;
+            meta.state[PACKETDT_VALID_BIT:PACKETDT_VALID_BIT] = 1;
+            meta.state[PACKETDT_DIRECTION_BIT:PACKETDT_DIRECTION_BIT] = meta.packet_low_to_high;
+            meta.state[PACKETDT_FINGERPRINT_MSB:PACKETDT_FINGERPRINT_LSB] = meta.fingerprint;
             meta.forward = 1;
             meta.state_valid = 1;
-            meta.state_status = STATEDT_STATUS_ALLOCATED;
-            statedt_allocations.count(0);
+            meta.state_status = PACKETDT_STATUS_ALLOCATED;
+            packetdt_allocations.count(0);
             update_state();
             flow_bank0.write(meta.index0, meta.state);
-        } else if (meta.state[STATEDT_FINGERPRINT_MSB:STATEDT_FINGERPRINT_LSB] == meta.fingerprint) {
-            meta.forward = (bit<1>)(meta.state[STATEDT_DIRECTION_BIT:STATEDT_DIRECTION_BIT] == meta.packet_low_to_high);
+        } else if (meta.state[PACKETDT_FINGERPRINT_MSB:PACKETDT_FINGERPRINT_LSB] == meta.fingerprint) {
+            meta.forward = (bit<1>)(meta.state[PACKETDT_DIRECTION_BIT:PACKETDT_DIRECTION_BIT] == meta.packet_low_to_high);
             meta.state_valid = 1;
-            meta.state_status = STATEDT_STATUS_MATCH;
+            meta.state_status = PACKETDT_STATUS_MATCH;
             update_state();
             flow_bank0.write(meta.index0, meta.state);
         } else {
-            statedt_fingerprint_mismatches.count(0);
+            packetdt_fingerprint_mismatches.count(0);
         }
     }
 
     action try_bank1() {
         flow_bank1.read(meta.state, meta.index1);
-        if (meta.state[STATEDT_VALID_BIT:STATEDT_VALID_BIT] == 0) {
+        if (meta.state[PACKETDT_VALID_BIT:PACKETDT_VALID_BIT] == 0) {
             meta.state = 0;
-            meta.state[STATEDT_VALID_BIT:STATEDT_VALID_BIT] = 1;
-            meta.state[STATEDT_DIRECTION_BIT:STATEDT_DIRECTION_BIT] = meta.packet_low_to_high;
-            meta.state[STATEDT_FINGERPRINT_MSB:STATEDT_FINGERPRINT_LSB] = meta.fingerprint;
+            meta.state[PACKETDT_VALID_BIT:PACKETDT_VALID_BIT] = 1;
+            meta.state[PACKETDT_DIRECTION_BIT:PACKETDT_DIRECTION_BIT] = meta.packet_low_to_high;
+            meta.state[PACKETDT_FINGERPRINT_MSB:PACKETDT_FINGERPRINT_LSB] = meta.fingerprint;
             meta.forward = 1;
             meta.state_valid = 1;
-            meta.state_status = STATEDT_STATUS_ALLOCATED;
-            statedt_allocations.count(0);
+            meta.state_status = PACKETDT_STATUS_ALLOCATED;
+            packetdt_allocations.count(0);
             update_state();
             flow_bank1.write(meta.index1, meta.state);
-        } else if (meta.state[STATEDT_FINGERPRINT_MSB:STATEDT_FINGERPRINT_LSB] == meta.fingerprint) {
-            meta.forward = (bit<1>)(meta.state[STATEDT_DIRECTION_BIT:STATEDT_DIRECTION_BIT] == meta.packet_low_to_high);
+        } else if (meta.state[PACKETDT_FINGERPRINT_MSB:PACKETDT_FINGERPRINT_LSB] == meta.fingerprint) {
+            meta.forward = (bit<1>)(meta.state[PACKETDT_DIRECTION_BIT:PACKETDT_DIRECTION_BIT] == meta.packet_low_to_high);
             meta.state_valid = 1;
-            meta.state_status = STATEDT_STATUS_MATCH;
+            meta.state_status = PACKETDT_STATUS_MATCH;
             update_state();
             flow_bank1.write(meta.index1, meta.state);
         } else {
-            meta.state_status = STATEDT_STATUS_FALLBACK_COLLISION;
-            statedt_fingerprint_mismatches.count(0);
-            statedt_collisions.count(0);
-            statedt_fallbacks.count(0);
+            meta.state_status = PACKETDT_STATUS_FALLBACK_COLLISION;
+            packetdt_fingerprint_mismatches.count(0);
+            packetdt_collisions.count(0);
+            packetdt_fallbacks.count(0);
         }
     }
 
@@ -230,7 +230,7 @@ control StateDTIngress(
         standard_metadata.egress_spec = standard_metadata.ingress_port;
         meta.class_id = CLASS_BENIGN;
         meta.state_valid = 0;
-        meta.state_status = STATEDT_STATUS_NOT_PROCESSED;
+        meta.state_status = PACKETDT_STATUS_NOT_PROCESSED;
 
         if (hdr.ipv4.isValid() && (hdr.tcp.isValid() || hdr.udp.isValid())) {
             canonicalize();
@@ -258,25 +258,25 @@ control StateDTIngress(
             hdr.result.state_valid = meta.state_valid;
             hdr.result.state_status = meta.state_status;
             hdr.result.reserved = 0;
-            hdr.ethernet.ether_type = ETHERTYPE_STATEDT;
+            hdr.ethernet.ether_type = ETHERTYPE_PACKETDT;
         }
     }
 }
 
-control StateDTEgress(
+control PacketDTEgress(
         inout headers_t hdr,
         inout metadata_t meta,
         inout standard_metadata_t standard_metadata) {
     apply { }
 }
 
-control StateDTComputeChecksum(
+control PacketDTComputeChecksum(
         inout headers_t hdr,
         inout metadata_t meta) {
     apply { }
 }
 
-control StateDTDeparser(packet_out packet, in headers_t hdr) {
+control PacketDTDeparser(packet_out packet, in headers_t hdr) {
     apply {
         packet.emit(hdr.ethernet);
         packet.emit(hdr.result);
@@ -287,10 +287,10 @@ control StateDTDeparser(packet_out packet, in headers_t hdr) {
 }
 
 V1Switch(
-    StateDTParser(),
-    StateDTVerifyChecksum(),
-    StateDTIngress(),
-    StateDTEgress(),
-    StateDTComputeChecksum(),
-    StateDTDeparser()
+    PacketDTParser(),
+    PacketDTVerifyChecksum(),
+    PacketDTIngress(),
+    PacketDTEgress(),
+    PacketDTComputeChecksum(),
+    PacketDTDeparser()
 ) main;

@@ -11,7 +11,7 @@ from .leo import run_leo
 from .llsy import run_llsy
 from .netbeacon import run_netbeacon
 from .splidt import run_splidt
-from .statedt import run_statedt, synthetic_example
+from .packetdt import run_packetdt
 from .tree import ModelResult
 
 
@@ -23,17 +23,17 @@ RUNNERS: dict[str, Runner] = {
     "netbeacon": run_netbeacon,
     "adaflow": run_adaflow,
     "leo": run_leo,
-    "statedt": run_statedt,
+    "packetdt": run_packetdt,
 }
 
-MODEL_ORDER = ["splidt", "llsy", "netbeacon", "adaflow", "leo", "statedt"]
+MODEL_ORDER = ["splidt", "llsy", "netbeacon", "adaflow", "leo", "packetdt"]
 MODEL_LABELS = {
     "splidt": "SpliDT",
     "llsy": "LLSY",
     "netbeacon": "NetBeacon",
     "adaflow": "AdaFlow",
     "leo": "LEO",
-    "statedt": "StateDT",
+    "packetdt": "PacketDT",
 }
 
 
@@ -54,13 +54,9 @@ def run_one(command: str, config: ExperimentConfig) -> ModelResult:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["splidt", "llsy", "iisy", "netbeacon", "adaflow", "leo", "statedt", "degradation", "all", "example"])
+    parser.add_argument("command", choices=["splidt", "llsy", "iisy", "netbeacon", "adaflow", "leo", "packetdt", "degradation", "all"])
     parser.add_argument("--config", default="configs/datasets/cic_ids_2017.yaml")
     args = parser.parse_args()
-
-    if args.command == "example":
-        synthetic_example()
-        return
 
     config = load_experiment_config(args.config)
     if args.command == "degradation":

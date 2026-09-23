@@ -24,23 +24,12 @@ METRICS_COLUMNS = [
     "test_samples",
     "macro_f1",
     "max_depth",
+    "tree_nodes",
+    "num_thresholds",
     "num_features",
-    "num_partitions",
     "feature_state_bits",
-    "metadata_bits",
-    "logical_entry_bits",
     "aligned_entry_bits",
     "estimated_flow_capacity",
-    "feature_table_entries",
-    "tree_table_entries",
-    "total_table_entries",
-    "tcam_blocks",
-    "tcam_stages",
-    "tcam_capacity_mb",
-    "tcam_memory_mb",
-    "register_words_per_flow",
-    "within_tcam_capacity",
-    "within_stage_budget",
     "target_feasible",
 ]
 
@@ -54,6 +43,8 @@ class ModelResult:
     macro_f1: float | None
     max_depth: int | None
     num_features: int | None
+    tree_nodes: int | None = None
+    num_thresholds: int | None = None
     test_samples: int | None = None
     num_partitions: int | None = None
     feature_state_bits: int | None = None
@@ -71,6 +62,7 @@ class ModelResult:
     register_words_per_flow: int | None = None
     within_tcam_capacity: bool | None = None
     within_stage_budget: bool | None = None
+    within_backend_limits: bool = True
     target_feasible: bool | None = None
 
     def metrics_row(self) -> dict[str, Any]:
@@ -293,9 +285,11 @@ def _validate_metrics_rows(
         macro_f1 = _required_float(row, "macro_f1", position)
         if not 0.0 <= macro_f1 <= 1.0:
             raise ValueError(f"metrics row {position} macro_f1 must be in [0, 1]")
-        for field in ["test_samples", "num_features", "num_partitions"]:
+        for field in ["test_samples"]:
             if _required_int(row, field, position) <= 0:
                 raise ValueError(f"metrics row {position} {field} must be positive")
+        if _required_int(row, "num_features", position) < 0:
+            raise ValueError(f"metrics row {position} num_features cannot be negative")
         if _required_int(row, "max_depth", position) < 0:
             raise ValueError(f"metrics row {position} max_depth cannot be negative")
         if scope == "flow_scaling":
@@ -303,27 +297,13 @@ def _validate_metrics_rows(
             flows_used = _required_int(row, "flows_used", position)
             if flow_count <= 0 or not 0 <= flows_used <= flow_count:
                 raise ValueError(f"metrics row {position} has invalid flow counts")
-        for field in [
-            "feature_table_entries",
-            "tree_table_entries",
-            "total_table_entries",
-            "tcam_blocks",
-            "tcam_stages",
-            "tcam_capacity_mb",
-            "tcam_memory_mb",
-        ]:
-            if _required_float(row, field, position) < 0:
-                raise ValueError(f"metrics row {position} {field} cannot be negative")
-        feature_entries = _required_int(row, "feature_table_entries", position)
-        tree_entries = _required_int(row, "tree_table_entries", position)
-        total_entries = _required_int(row, "total_table_entries", position)
-        if total_entries != feature_entries + tree_entries:
-            raise ValueError(f"metrics row {position} has inconsistent table entries")
-        within_tcam = _required_bool(row, "within_tcam_capacity", position)
-        within_stages = _required_bool(row, "within_stage_budget", position)
-        feasible = _required_bool(row, "target_feasible", position)
-        if feasible != (within_tcam and within_stages):
-            raise ValueError(f"metrics row {position} has inconsistent feasibility flags")
+        for field in ["tree_nodes", "num_thresholds", "feature_state_bits",
+                      "aligned_entry_bits", "estimated_flow_capacity"]:
+            value = row.get(field)
+            if value != "" and value is not None and not pd.isna(value):
+                if _required_float(row, field, position) < 0:
+                    raise ValueError(f"metrics row {position} {field} cannot be negative")
+        _required_bool(row, "target_feasible", position)
 
 
 def _required_float(row: dict[str, Any], field: str, position: int) -> float:

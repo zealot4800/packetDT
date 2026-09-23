@@ -46,14 +46,10 @@ leo:
   max_depth: 15
   max_features: 7
 
-statedt:
+packetdt:
   max_depth: 15
-  max_features: 7
-  feature_selection:
-    explicit_features: []
-  state:
-    fingerprint_bits: 16
-    direction_bits: 1
-    valid_bits: 1
-    allocator: "two_choice"
-  fallback: "majority_class"
+  max_features: 6
+  max_accuracy_loss: 0.001
+  fingerprint_bits: 16
+  direction_bits: 1
+  valid_bits: 1

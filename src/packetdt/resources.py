@@ -33,6 +33,8 @@ class TargetProfile:
 
 @dataclass
 class ResourceReport:
+    tree_nodes: int | None = None
+    num_thresholds: int | None = None
     feature_table_entries: int = 0
     tree_table_entries: int = 0
     total_table_entries: int = 0
@@ -48,6 +50,7 @@ class ResourceReport:
     estimated_flow_capacity: int | None = None
     within_tcam_capacity: bool = True
     within_stage_budget: bool = True
+    within_backend_limits: bool = True
     target_feasible: bool = True
 
 
@@ -96,8 +99,9 @@ def _tree_report(
     extra_stages: int = 0,
     state_bits: int | None = None,
     metadata_bits: int | None = None,
+    key_width_bits: int | None = None,
 ) -> ResourceReport:
-    key_width = target.node_id_width + max(1, num_features) * target.feature_width
+    key_width = key_width_bits or (target.node_id_width + max(1, num_features) * target.feature_width)
     feature_stages = tcam_stage_count(feature_entries, key_width, target) if feature_entries else 0
     tree_stages = tcam_stage_count(max(1, tree_entries), key_width, target)
     stages = feature_stages + tree_stages + extra_stages
@@ -191,7 +195,7 @@ def estimate_leo_resources(target: TargetProfile, num_features: int, tree_entrie
     return _tree_report(target, num_features, tree_entries, extra_stages=state_update_stages(num_features, target), state_bits=state_bits, metadata_bits=1)
 
 
-def estimate_statedt_resources(
+def estimate_packetdt_resources(
     target: TargetProfile,
     tree_entries: int,
     feature_state_bits: int,
@@ -200,14 +204,25 @@ def estimate_statedt_resources(
     fingerprint_bits: int,
     direction_bits: int,
     valid_bits: int,
+    tree_nodes: int,
+    num_thresholds: int,
+    within_backend_limits: bool = True,
 ) -> ResourceReport:
-    """Estimate the exact canonical StateDT entry, excluding global counters."""
+    """Estimate the exact canonical PacketDT entry, excluding global counters."""
     metadata_bits = fingerprint_bits + direction_bits + valid_bits
-    return _tree_report(
+    report = _tree_report(
         target,
         num_features,
         tree_entries,
         extra_stages=state_update_stages(num_features, target),
         state_bits=feature_state_bits,
         metadata_bits=metadata_bits,
+        # The preserved P4 backend has six 16-bit range keys, including unused
+        # fields fixed to zero. Compact register widths do not shrink these keys.
+        key_width_bits=6 * 16,
     )
+    report.tree_nodes = tree_nodes
+    report.num_thresholds = num_thresholds
+    report.within_backend_limits = within_backend_limits
+    report.target_feasible = report.target_feasible and within_backend_limits
+    return report

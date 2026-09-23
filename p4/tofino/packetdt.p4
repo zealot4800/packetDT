@@ -1,9 +1,9 @@
 #include <core.p4>
 #include <tna.p4>
-#include "../common/statedt_headers.p4"
-#include "../common/statedt_model.p4inc"
-#include "../common/statedt_layout.p4inc"
-#include "../common/statedt_entry_type.p4inc"
+#include "../common/packetdt_headers.p4"
+#include "../common/packetdt_model.p4inc"
+#include "../common/packetdt_layout.p4inc"
+#include "../common/packetdt_entry_type.p4inc"
 
 @pragma pa_auto_init_metadata
 
@@ -81,73 +81,73 @@ control SwitchIngress(
 
     // One canonical packed entry per choice makes ownership validation and
     // update one atomic RegisterAction operation.
-    Register<statedt_entry_t, bit<15>>(FLOW_BANK_SIZE, 0) flow_bank0;
-    Register<statedt_entry_t, bit<15>>(FLOW_BANK_SIZE, 0) flow_bank1;
+    Register<packetdt_entry_t, bit<15>>(FLOW_BANK_SIZE, 0) flow_bank0;
+    Register<packetdt_entry_t, bit<15>>(FLOW_BANK_SIZE, 0) flow_bank1;
 
-    Register<bit<32>, bit<1>>(1, 32w0) statedt_allocations;
-    Register<bit<32>, bit<1>>(1, 32w0) statedt_fingerprint_mismatches;
-    Register<bit<32>, bit<1>>(1, 32w0) statedt_collisions;
-    Register<bit<32>, bit<1>>(1, 32w0) statedt_fallbacks;
+    Register<bit<32>, bit<1>>(1, 32w0) packetdt_allocations;
+    Register<bit<32>, bit<1>>(1, 32w0) packetdt_fingerprint_mismatches;
+    Register<bit<32>, bit<1>>(1, 32w0) packetdt_collisions;
+    Register<bit<32>, bit<1>>(1, 32w0) packetdt_fallbacks;
 
-    RegisterAction<bit<32>, bit<1>, bit<32>>(statedt_allocations) count_allocation = {
+    RegisterAction<bit<32>, bit<1>, bit<32>>(packetdt_allocations) count_allocation = {
         void apply(inout bit<32> value, out bit<32> result) {
             value = value + 1; result = value;
         }
     };
-    RegisterAction<bit<32>, bit<1>, bit<32>>(statedt_fingerprint_mismatches) count_mismatch = {
+    RegisterAction<bit<32>, bit<1>, bit<32>>(packetdt_fingerprint_mismatches) count_mismatch = {
         void apply(inout bit<32> value, out bit<32> result) {
             value = value + (bit<32>) meta.mismatch_increment; result = value;
         }
     };
-    RegisterAction<bit<32>, bit<1>, bit<32>>(statedt_collisions) count_collision = {
+    RegisterAction<bit<32>, bit<1>, bit<32>>(packetdt_collisions) count_collision = {
         void apply(inout bit<32> value, out bit<32> result) {
             value = value + 1; result = value;
         }
     };
-    RegisterAction<bit<32>, bit<1>, bit<32>>(statedt_fallbacks) count_fallback = {
+    RegisterAction<bit<32>, bit<1>, bit<32>>(packetdt_fallbacks) count_fallback = {
         void apply(inout bit<32> value, out bit<32> result) {
             value = value + 1; result = value;
         }
     };
 
-    RegisterAction<statedt_entry_t, bit<15>, bit<2>>(flow_bank0) access_bank0 = {
-        void apply(inout statedt_entry_t value, out bit<2> result) {
+    RegisterAction<packetdt_entry_t, bit<15>, bit<2>>(flow_bank0) access_bank0 = {
+        void apply(inout packetdt_entry_t value, out bit<2> result) {
             bit<16> incoming_region;
             bit<17> total;
-            result = STATEDT_STATUS_NOT_PROCESSED;
-            if (value[STATEDT_VALID_BIT:STATEDT_VALID_BIT] == 0) {
+            result = PACKETDT_STATUS_NOT_PROCESSED;
+            if (value[PACKETDT_VALID_BIT:PACKETDT_VALID_BIT] == 0) {
                 value = 0;
-                value[STATEDT_FINGERPRINT_MSB:STATEDT_FINGERPRINT_LSB] = meta.fingerprint;
-                value[STATEDT_DIRECTION_BIT:STATEDT_DIRECTION_BIT] = meta.packet_low_to_high;
-                value[STATEDT_VALID_BIT:STATEDT_VALID_BIT] = 1;
+                value[PACKETDT_FINGERPRINT_MSB:PACKETDT_FINGERPRINT_LSB] = meta.fingerprint;
+                value[PACKETDT_DIRECTION_BIT:PACKETDT_DIRECTION_BIT] = meta.packet_low_to_high;
+                value[PACKETDT_VALID_BIT:PACKETDT_VALID_BIT] = 1;
                 meta.forward = 1;
-#include "../common/statedt_update_value.p4inc"
-                result = STATEDT_STATUS_ALLOCATED;
-            } else if (value[STATEDT_FINGERPRINT_MSB:STATEDT_FINGERPRINT_LSB] == meta.fingerprint) {
-                meta.forward = (bit<1>)(value[STATEDT_DIRECTION_BIT:STATEDT_DIRECTION_BIT] == meta.packet_low_to_high);
-#include "../common/statedt_update_value.p4inc"
-                result = STATEDT_STATUS_MATCH;
+#include "../common/packetdt_update_value.p4inc"
+                result = PACKETDT_STATUS_ALLOCATED;
+            } else if (value[PACKETDT_FINGERPRINT_MSB:PACKETDT_FINGERPRINT_LSB] == meta.fingerprint) {
+                meta.forward = (bit<1>)(value[PACKETDT_DIRECTION_BIT:PACKETDT_DIRECTION_BIT] == meta.packet_low_to_high);
+#include "../common/packetdt_update_value.p4inc"
+                result = PACKETDT_STATUS_MATCH;
             }
         }
     };
 
-    RegisterAction<statedt_entry_t, bit<15>, bit<2>>(flow_bank1) access_bank1 = {
-        void apply(inout statedt_entry_t value, out bit<2> result) {
+    RegisterAction<packetdt_entry_t, bit<15>, bit<2>>(flow_bank1) access_bank1 = {
+        void apply(inout packetdt_entry_t value, out bit<2> result) {
             bit<16> incoming_region;
             bit<17> total;
-            result = STATEDT_STATUS_NOT_PROCESSED;
-            if (value[STATEDT_VALID_BIT:STATEDT_VALID_BIT] == 0) {
+            result = PACKETDT_STATUS_NOT_PROCESSED;
+            if (value[PACKETDT_VALID_BIT:PACKETDT_VALID_BIT] == 0) {
                 value = 0;
-                value[STATEDT_FINGERPRINT_MSB:STATEDT_FINGERPRINT_LSB] = meta.fingerprint;
-                value[STATEDT_DIRECTION_BIT:STATEDT_DIRECTION_BIT] = meta.packet_low_to_high;
-                value[STATEDT_VALID_BIT:STATEDT_VALID_BIT] = 1;
+                value[PACKETDT_FINGERPRINT_MSB:PACKETDT_FINGERPRINT_LSB] = meta.fingerprint;
+                value[PACKETDT_DIRECTION_BIT:PACKETDT_DIRECTION_BIT] = meta.packet_low_to_high;
+                value[PACKETDT_VALID_BIT:PACKETDT_VALID_BIT] = 1;
                 meta.forward = 1;
-#include "../common/statedt_update_value.p4inc"
-                result = STATEDT_STATUS_ALLOCATED;
-            } else if (value[STATEDT_FINGERPRINT_MSB:STATEDT_FINGERPRINT_LSB] == meta.fingerprint) {
-                meta.forward = (bit<1>)(value[STATEDT_DIRECTION_BIT:STATEDT_DIRECTION_BIT] == meta.packet_low_to_high);
-#include "../common/statedt_update_value.p4inc"
-                result = STATEDT_STATUS_MATCH;
+#include "../common/packetdt_update_value.p4inc"
+                result = PACKETDT_STATUS_ALLOCATED;
+            } else if (value[PACKETDT_FINGERPRINT_MSB:PACKETDT_FINGERPRINT_LSB] == meta.fingerprint) {
+                meta.forward = (bit<1>)(value[PACKETDT_DIRECTION_BIT:PACKETDT_DIRECTION_BIT] == meta.packet_low_to_high);
+#include "../common/packetdt_update_value.p4inc"
+                result = PACKETDT_STATUS_MATCH;
             }
         }
     };
@@ -224,10 +224,10 @@ control SwitchIngress(
             meta.features.total_bwd_packets : range;
         }
         actions = { set_class; }
-        size = STATEDT_RULE_COUNT;
+        size = PACKETDT_RULE_COUNT;
         default_action = set_class(CLASS_BENIGN);
         const entries = {
-#include "../common/statedt_entries.p4inc"
+#include "../common/packetdt_entries.p4inc"
         }
     }
 
@@ -237,7 +237,7 @@ control SwitchIngress(
         meta.class_id = CLASS_BENIGN;
         meta.state_valid = 0;
         meta.mismatch_increment = 0;
-        meta.state_status = STATEDT_STATUS_NOT_PROCESSED;
+        meta.state_status = PACKETDT_STATUS_NOT_PROCESSED;
 
         if (hdr.ipv4.isValid() && (hdr.tcp.isValid() || hdr.udp.isValid())) {
             meta.packet_psh = 0;
@@ -258,23 +258,23 @@ control SwitchIngress(
                 hdr.ipv4.protocol, meta.low_port, meta.high_port });
 
             probe_result = access_bank0.execute(meta.index0);
-            if (probe_result == STATEDT_STATUS_NOT_PROCESSED) {
+            if (probe_result == PACKETDT_STATUS_NOT_PROCESSED) {
                 meta.mismatch_increment = 1;
                 probe_result = access_bank1.execute(meta.index1);
-                if (probe_result == STATEDT_STATUS_NOT_PROCESSED) {
+                if (probe_result == PACKETDT_STATUS_NOT_PROCESSED) {
                     meta.mismatch_increment = 2;
                     meta.counter_value = count_collision.execute(1w0);
                     meta.counter_value = count_fallback.execute(1w0);
-                    meta.state_status = STATEDT_STATUS_FALLBACK_COLLISION;
+                    meta.state_status = PACKETDT_STATUS_FALLBACK_COLLISION;
                 }
             }
             if (meta.mismatch_increment != 0) {
                 meta.counter_value = count_mismatch.execute(1w0);
             }
-            if (probe_result != STATEDT_STATUS_NOT_PROCESSED) {
+            if (probe_result != PACKETDT_STATUS_NOT_PROCESSED) {
                 meta.state_valid = 1;
                 meta.state_status = probe_result;
-                if (probe_result == STATEDT_STATUS_ALLOCATED) {
+                if (probe_result == PACKETDT_STATUS_ALLOCATED) {
                     meta.counter_value = count_allocation.execute(1w0);
                 }
                 classify.apply();
@@ -286,7 +286,7 @@ control SwitchIngress(
             hdr.result.state_valid = meta.state_valid;
             hdr.result.state_status = meta.state_status;
             hdr.result.reserved = 0;
-            hdr.ethernet.ether_type = ETHERTYPE_STATEDT;
+            hdr.ethernet.ether_type = ETHERTYPE_PACKETDT;
         }
     }
 }

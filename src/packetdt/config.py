@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -77,12 +78,12 @@ class AdaFlowConfig(BasicTreeConfig):
 
 
 @dataclass(frozen=True)
-class StateDTConfig(BasicTreeConfig):
-    explicit_features: tuple[str, ...]
-    fingerprint_bits: int
-    direction_bits: int
-    valid_bits: int
-    fallback: str
+class PacketDTConfig(BasicTreeConfig):
+    max_accuracy_loss: float = 0.001
+    search_candidates: int = 0
+    fingerprint_bits: int = 16
+    direction_bits: int = 1
+    valid_bits: int = 1
 
 
 @dataclass(frozen=True)
@@ -102,7 +103,7 @@ class ExperimentConfig:
     netbeacon: NetBeaconConfig
     adaflow: AdaFlowConfig
     leo: BasicTreeConfig
-    statedt: StateDTConfig
+    packetdt: PacketDTConfig
 
 
 def _read_yaml(path: str | Path) -> dict[str, Any]:
@@ -192,7 +193,7 @@ def _basic(raw: dict[str, Any], section: str) -> BasicTreeConfig:
 def load_experiment_config(path: str) -> ExperimentConfig:
     config_path = Path(path)
     raw = _read_yaml(config_path)
-    for section in ["dataset", "experiment", "scaling", "splidt", "llsy", "netbeacon", "adaflow", "leo", "statedt"]:
+    for section in ["dataset", "experiment", "scaling", "splidt", "llsy", "netbeacon", "adaflow", "leo", "packetdt"]:
         if section not in raw:
             raise ValueError(f"config missing required section: {section}")
 
@@ -252,36 +253,31 @@ def load_experiment_config(path: str) -> ExperimentConfig:
         determination_threshold=determination_threshold,
     )
 
-    statedt_raw = raw["statedt"] or {}
-    selection = statedt_raw.get("feature_selection") or {}
-    state = statedt_raw.get("state") or {}
-    if state.get("allocator") != "two_choice":
-        raise ValueError("statedt.state.allocator must be 'two_choice'")
-    if not bool(statedt_raw.get("exact_equivalence", True)):
-        raise ValueError("statedt.exact_equivalence must be true")
-    statedt = StateDTConfig(
-        max_depth=_positive_int(statedt_raw.get("max_depth"), "statedt.max_depth"),
-        max_features=_positive_int(statedt_raw.get("max_features"), "statedt.max_features"),
-        explicit_features=tuple(
-            str(item) for item in selection.get("explicit_features", []) or []
-        ),
-        fingerprint_bits=_positive_int(
-            state.get("fingerprint_bits"), "statedt.state.fingerprint_bits"
-        ),
-        direction_bits=_positive_int(
-            state.get("direction_bits", 1), "statedt.state.direction_bits"
-        ),
-        valid_bits=_positive_int(state.get("valid_bits"), "statedt.state.valid_bits"),
-        fallback=str(statedt_raw.get("fallback", "majority_class")),
+    packetdt_raw = raw["packetdt"] or {}
+    allowed = set(PacketDTConfig.__dataclass_fields__)
+    unknown = set(packetdt_raw) - allowed
+    if unknown:
+        raise ValueError(f"unknown packetdt parameters: {sorted(unknown)}")
+    options = {}
+    for name in ("max_accuracy_loss",):
+        value = packetdt_raw.get(name, PacketDTConfig.__dataclass_fields__[name].default)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+            raise ValueError(f"packetdt.{name} must be finite and non-negative")
+        options[name] = float(value)
+    if options["max_accuracy_loss"] > 1:
+        raise ValueError("packetdt.max_accuracy_loss must be in [0, 1]")
+    search_candidates = packetdt_raw.get("search_candidates", 0)
+    if isinstance(search_candidates, bool) or not isinstance(search_candidates, int) or search_candidates < 0:
+        raise ValueError("packetdt.search_candidates must be a non-negative integer")
+    options["search_candidates"] = search_candidates
+    for name, width in (("fingerprint_bits", 16), ("direction_bits", 1), ("valid_bits", 1)):
+        if packetdt_raw.get(name, width) != width:
+            raise ValueError(f"packetdt.{name} must be {width} for the P4 targets")
+    packetdt = PacketDTConfig(
+        max_depth=_positive_int(packetdt_raw.get("max_depth"), "packetdt.max_depth"),
+        max_features=_positive_int(packetdt_raw.get("max_features"), "packetdt.max_features"),
+        **options,
     )
-    if statedt.fallback not in {"majority_class", "no_prediction"}:
-        raise ValueError("statedt.fallback must be 'majority_class' or 'no_prediction'")
-    if statedt.fingerprint_bits != 16:
-        raise ValueError("statedt.state.fingerprint_bits must be 16 for the P4 targets")
-    if statedt.valid_bits != 1:
-        raise ValueError("statedt.state.valid_bits must be 1")
-    if statedt.direction_bits != 1:
-        raise ValueError("statedt.state.direction_bits must be 1")
 
     return ExperimentConfig(
         path=config_path,
@@ -294,5 +290,5 @@ def load_experiment_config(path: str) -> ExperimentConfig:
         netbeacon=netbeacon,
         adaflow=adaflow,
         leo=_basic(raw["leo"] or {}, "leo"),
-        statedt=statedt,
+        packetdt=packetdt,
     )
