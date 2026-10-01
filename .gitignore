@@ -8,4 +8,6 @@ __pycache__/
 /results/
 /papers/*
 .DS_Store
+/zlog-cfg-cur
 plots/*
+p4/tofino/RESOURCE_REPORT.md

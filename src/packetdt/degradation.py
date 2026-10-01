@@ -4,18 +4,17 @@ import contextlib
 import gc
 import hashlib
 import io
-import random
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 import pandas as pd
 from sklearn.metrics import f1_score
 
-from .config import ExperimentConfig
-from .data import load_adaflow_dataset, load_full_flow_dataset, load_packet_dataset, load_partition_dataset, load_phase_dataset, split_window_dataset
+from .config import BasicTreeConfig, ExperimentConfig
+from .data import DatasetSplit, load_adaflow_dataset, load_full_flow_dataset, load_packet_dataset, load_partition_dataset, load_phase_dataset, split_window_dataset
 from .resources import (
     ResourceReport,
     TargetProfile,
@@ -28,7 +27,7 @@ from .resources import (
 from .scaling import AllocationResult, sample_indices, two_choice_allocation
 from .splidt import SpliDT
 from .packetdt import PacketDT
-from .tree import fit_tree, remove_auxiliary_csvs, select_top_k_features, write_metrics_rows
+from .tree import fit_selected_tree, remove_auxiliary_csvs, write_metrics_rows
 
 
 @dataclass
@@ -42,7 +41,6 @@ class ModelEvaluation:
     max_depth: int
     num_features: int
     num_partitions: int = 1
-    stateful: bool = False
 
 
 @dataclass(frozen=True)
@@ -55,8 +53,6 @@ def run_flow_count_metrics(config: ExperimentConfig) -> list[Path]:
     output_paths = _model_metrics_output_paths(config)
     stale_output_path = _stale_dataset_metrics_output_path(config)
     legacy_output_path = _legacy_degradation_output_path(config)
-    random.seed(config.seed)
-    np.random.seed(config.seed)
     written_paths = []
     builders = [
         _evaluate_splidt,
@@ -77,7 +73,7 @@ def run_flow_count_metrics(config: ExperimentConfig) -> list[Path]:
                 [_evaluation_metrics_row(config, evaluation)],
                 replace_scope="evaluation",
             )
-            _write_flow_metrics_csv(output_path, rows)
+            write_metrics_rows(output_path, rows, replace_scope="flow_scaling")
             written_paths.append(output_path)
             del rows
             del evaluation
@@ -111,10 +107,6 @@ def _stale_dataset_metrics_output_path(config: ExperimentConfig) -> Path:
 
 def _legacy_degradation_output_path(config: ExperimentConfig) -> Path:
     return Path("results") / config.dataset.name / "degradation" / "flow_accuracy_degradation.csv"
-
-
-def _write_flow_metrics_csv(output_path: Path, rows: list[dict[str, Any]]) -> None:
-    write_metrics_rows(output_path, rows, replace_scope="flow_scaling")
 
 
 def _remove_stale_csv(output_path: Path) -> None:
@@ -154,53 +146,21 @@ def _evaluate_splidt(config: ExperimentConfig) -> ModelEvaluation:
         max_depth=config.splidt.max_depth,
         num_features=len(set(selected)),
         num_partitions=partition_count,
-        stateful=True,
     )
 
 
 def _evaluate_llsy(config: ExperimentConfig) -> ModelEvaluation:
     split = load_packet_dataset(config.dataset, config.llsy.packet_index)
-    selected = select_top_k_features(split.X_train, split.y_train, config.llsy.max_features, config.seed)
-    model = fit_tree(split.X_train[selected], split.y_train, config.llsy.max_depth, config.seed)
-    predictions = model.predict(split.X_test[selected])
-    resources = estimate_llsy_resources(
-        TargetProfile.from_config(config.target),
-        len(selected),
-        model.tree_.node_count,
-    )
-    return ModelEvaluation(
-        key="llsy",
-        label="LLSY",
-        y_true=_string_array(split.y_test),
-        predictions=_string_array(predictions),
-        train_majority_label=_majority_label(split.y_train),
-        resources=resources,
-        max_depth=model.get_depth(),
-        num_features=len(selected),
-        num_partitions=1,
-        stateful=True,
-    )
+    return _evaluate_baseline(config, "llsy", "LLSY", split, config.llsy, estimate_llsy_resources)
 
 
 def _evaluate_netbeacon(config: ExperimentConfig) -> ModelEvaluation:
     split = load_phase_dataset(config.dataset, config.netbeacon.phases)
-    selected = select_top_k_features(split.X_train, split.y_train, config.netbeacon.max_features, config.seed)
-    model = fit_tree(split.X_train[selected], split.y_train, config.netbeacon.max_depth, config.seed)
-    predictions = model.predict(split.X_test[selected])
-    target = TargetProfile.from_config(config.target)
-    resources = estimate_netbeacon_resources(target, len(selected), model.tree_.node_count, len(config.netbeacon.phases))
-
-    return ModelEvaluation(
-        key="netbeacon",
-        label="NetBeacon",
-        y_true=_string_array(split.y_test),
-        predictions=_string_array(predictions),
-        train_majority_label=_majority_label(split.y_train),
-        resources=resources,
-        max_depth=model.get_depth(),
-        num_features=len(selected),
-        num_partitions=1,
-        stateful=True,
+    return _evaluate_baseline(
+        config, "netbeacon", "NetBeacon", split, config.netbeacon,
+        lambda target, features, nodes: estimate_netbeacon_resources(
+            target, features, nodes, len(config.netbeacon.phases)
+        ),
     )
 
 
@@ -212,54 +172,38 @@ def _evaluate_adaflow(config: ExperimentConfig) -> ModelEvaluation:
         settings.phase_delta,
         settings.num_dense_phases,
     )
-    selected = select_top_k_features(split.X_train, split.y_train, settings.max_features, config.seed)
-    model = fit_tree(
-        split.X_train[selected],
-        split.y_train,
-        settings.max_depth,
-        config.seed,
-        sample_weight=split.train_sample_weights,
-    )
-    predictions = model.predict(split.X_test[selected])
-    resources = estimate_adaflow_resources(
-        TargetProfile.from_config(config.target),
-        len(selected),
-        model.tree_.node_count,
-        max(phases),
-    )
-    return ModelEvaluation(
-        key="adaflow",
-        label="AdaFlow",
-        y_true=_string_array(split.y_test),
-        predictions=_string_array(predictions),
-        train_majority_label=_majority_label(split.y_train),
-        resources=resources,
-        max_depth=model.get_depth(),
-        num_features=len(selected),
-        num_partitions=1,
-        stateful=True,
+    return _evaluate_baseline(
+        config, "adaflow", "AdaFlow", split, settings,
+        lambda target, features, nodes: estimate_adaflow_resources(
+            target, features, nodes, max(phases)
+        ),
     )
 
 
 def _evaluate_leo(config: ExperimentConfig) -> ModelEvaluation:
     split = load_full_flow_dataset(config.dataset)
-    selected = select_top_k_features(split.X_train, split.y_train, config.leo.max_features, config.seed)
-    model = fit_tree(split.X_train[selected], split.y_train, config.leo.max_depth, config.seed)
-    predictions = model.predict(split.X_test[selected])
-    target = TargetProfile.from_config(config.target)
-    resources = estimate_leo_resources(target, len(selected), model.tree_.node_count)
+    return _evaluate_baseline(config, "leo", "LEO", split, config.leo, estimate_leo_resources)
 
+
+def _evaluate_baseline(
+    config: ExperimentConfig,
+    key: str,
+    label: str,
+    split: DatasetSplit,
+    settings: BasicTreeConfig,
+    estimate_resources: Callable[[TargetProfile, int, int], ResourceReport],
+) -> ModelEvaluation:
+    model, selected = fit_selected_tree(split, settings.max_features, settings.max_depth, config.seed)
     return ModelEvaluation(
-        key="leo",
-        label="LEO",
+        key=key,
+        label=label,
         y_true=_string_array(split.y_test),
-        predictions=_string_array(predictions),
+        predictions=_string_array(model.predict(split.X_test[selected])),
         train_majority_label=_majority_label(split.y_train),
-        resources=resources,
+        resources=estimate_resources(TargetProfile.from_config(config.target), len(selected), model.tree_.node_count),
         max_depth=model.get_depth(),
         num_features=len(selected),
         num_partitions=1,
-        stateful=True,
     )
 
 
@@ -278,7 +222,6 @@ def _evaluate_packetdt(config: ExperimentConfig) -> ModelEvaluation:
         max_depth=evaluated.trained.model.get_depth(),
         num_features=len(evaluated.trained.compiled.feature_specs),
         num_partitions=1,
-        stateful=True,
     )
 
 
@@ -286,44 +229,19 @@ def _build_flow_metrics_rows(config: ExperimentConfig, evaluations: list[ModelEv
     rows_by_model: dict[str, list[dict[str, Any]]] = {}
     for evaluation in evaluations:
         rows: list[dict[str, Any]] = []
-        fallback_label = _fallback_label(config, evaluation)
+        fallback_label = evaluation.train_majority_label
         label_ids = _label_ids(evaluation.y_true, evaluation.predictions, fallback_label)
         encoded_true = _encode_labels(evaluation.y_true, label_ids)
         encoded_predictions = _encode_labels(evaluation.predictions, label_ids)
         fallback_id = label_ids[fallback_label]
         for flow_count in config.scaling.requested_flows:
             population = _population_for_flow_count(evaluation, encoded_true, encoded_predictions, flow_count, config.seed)
-            if evaluation.stateful:
-                allocation = two_choice_allocation(
-                    flow_count,
-                    int(evaluation.resources.estimated_flow_capacity or 0),
-                    _stable_seed(config.seed, evaluation.key, flow_count, "allocation"),
-                )
-                rows.append(
-                    _row_for_population(
-                        config,
-                        evaluation,
-                        population,
-                        fallback_id,
-                        allocation,
-                    )
-                )
-            else:
-                allocation = AllocationResult(
-                    admitted_mask=np.ones(flow_count, dtype=bool),
-                    state_capacity=0,
-                    admitted_flows=flow_count,
-                    unresolved_flows=0,
-                )
-                rows.append(
-                    _row_for_population(
-                        config,
-                        evaluation,
-                        population,
-                        fallback_id,
-                        allocation,
-                    )
-                )
+            allocation = two_choice_allocation(
+                flow_count,
+                int(evaluation.resources.estimated_flow_capacity or 0),
+                _stable_seed(config.seed, evaluation.key, flow_count, "allocation"),
+            )
+            rows.append(_row_for_population(config, evaluation, population, fallback_id, allocation))
         rows_by_model[evaluation.key] = rows
     return rows_by_model
 
@@ -385,8 +303,7 @@ def _row_for_population(
     predictions = population.predictions
 
     overall_predictions = predictions.copy()
-    fallback_count = allocation.unresolved_flows if evaluation.stateful else 0
-    if fallback_count:
+    if allocation.unresolved_flows:
         overall_predictions[~allocation.admitted_mask] = fallback_id
 
     return {
@@ -439,10 +356,6 @@ def _macro_f1(y_true: np.ndarray, y_pred: np.ndarray) -> float:
 def _label_ids(y_true: np.ndarray, predictions: np.ndarray, fallback_label: str) -> dict[str, int]:
     labels = sorted(set(y_true.tolist()) | set(predictions.tolist()) | {fallback_label})
     return {label: index for index, label in enumerate(labels)}
-
-
-def _fallback_label(config: ExperimentConfig, evaluation: ModelEvaluation) -> str:
-    return evaluation.train_majority_label
 
 
 def _encode_labels(values: np.ndarray, label_ids: dict[str, int]) -> np.ndarray:

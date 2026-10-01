@@ -12,6 +12,8 @@ import pandas as pd
 from sklearn.metrics import f1_score
 from sklearn.tree import DecisionTreeClassifier
 
+from .data import DatasetSplit
+
 
 METRICS_COLUMNS = [
     "dataset",
@@ -175,6 +177,17 @@ def select_top_k_features(
         {"feature": candidates, "importance": selector.feature_importances_}
     ).sort_values(["importance", "feature"], ascending=[False, True])
     return ranked.head(max_features)["feature"].tolist()
+
+
+def fit_selected_tree(
+    split: DatasetSplit, max_features: int, max_depth: int, seed: int
+) -> tuple[DecisionTreeClassifier, list[str]]:
+    selected = select_top_k_features(split.X_train, split.y_train, max_features, seed)
+    model = fit_tree(
+        split.X_train[selected], split.y_train, max_depth, seed,
+        sample_weight=split.train_sample_weights,
+    )
+    return model, selected
 
 
 def extract_tree_nodes(model: DecisionTreeClassifier, feature_names: list[str]) -> list[dict[str, Any]]:

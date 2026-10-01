@@ -5,7 +5,7 @@ from pathlib import Path
 from .config import ExperimentConfig
 from .data import load_full_flow_dataset
 from .resources import TargetProfile, estimate_leo_resources
-from .tree import ModelResult, calculate_macro_f1, fit_tree, save_model_artifacts, select_top_k_features
+from .tree import ModelResult, calculate_macro_f1, fit_selected_tree, save_model_artifacts
 
 
 class LEO:
@@ -14,8 +14,9 @@ class LEO:
 
     def run(self, output_dir: Path) -> ModelResult:
         split = load_full_flow_dataset(self.config.dataset)
-        selected = select_top_k_features(split.X_train, split.y_train, self.config.leo.max_features, self.config.seed)
-        model = fit_tree(split.X_train[selected], split.y_train, self.config.leo.max_depth, self.config.seed)
+        model, selected = fit_selected_tree(
+            split, self.config.leo.max_features, self.config.leo.max_depth, self.config.seed
+        )
         predictions = model.predict(split.X_test[selected])
         macro_f1 = calculate_macro_f1(split.y_test, predictions)
         resources = estimate_leo_resources(TargetProfile.from_config(self.config.target), len(selected), model.tree_.node_count)

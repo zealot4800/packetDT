@@ -5,7 +5,7 @@ from pathlib import Path
 from .config import ExperimentConfig
 from .data import load_packet_dataset
 from .resources import TargetProfile, estimate_llsy_resources
-from .tree import ModelResult, calculate_macro_f1, fit_tree, save_model_artifacts, select_top_k_features
+from .tree import ModelResult, calculate_macro_f1, fit_selected_tree, save_model_artifacts
 
 
 class LLSY:
@@ -14,13 +14,9 @@ class LLSY:
 
     def run(self, output_dir: Path) -> ModelResult:
         split = load_packet_dataset(self.config.dataset, self.config.llsy.packet_index)
-        selected = select_top_k_features(
-            split.X_train,
-            split.y_train,
-            self.config.llsy.max_features,
-            self.config.seed,
+        model, selected = fit_selected_tree(
+            split, self.config.llsy.max_features, self.config.llsy.max_depth, self.config.seed
         )
-        model = fit_tree(split.X_train[selected], split.y_train, self.config.llsy.max_depth, self.config.seed)
         predictions = model.predict(split.X_test[selected])
         macro_f1 = calculate_macro_f1(split.y_test, predictions)
         resources = estimate_llsy_resources(

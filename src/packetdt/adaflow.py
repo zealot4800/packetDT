@@ -5,7 +5,7 @@ from pathlib import Path
 from .config import ExperimentConfig
 from .data import load_adaflow_dataset
 from .resources import TargetProfile, estimate_adaflow_resources
-from .tree import ModelResult, calculate_macro_f1, extract_tree_nodes, fit_tree, save_model_artifacts, select_top_k_features, write_json
+from .tree import ModelResult, calculate_macro_f1, extract_tree_nodes, fit_selected_tree, save_model_artifacts, write_json
 
 
 class AdaFlow:
@@ -22,14 +22,7 @@ class AdaFlow:
             settings.phase_delta,
             settings.num_dense_phases,
         )
-        selected = select_top_k_features(split.X_train, split.y_train, settings.max_features, self.config.seed)
-        model = fit_tree(
-            split.X_train[selected],
-            split.y_train,
-            settings.max_depth,
-            self.config.seed,
-            sample_weight=split.train_sample_weights,
-        )
+        model, selected = fit_selected_tree(split, settings.max_features, settings.max_depth, self.config.seed)
         predictions = model.predict(split.X_test[selected])
         macro_f1 = calculate_macro_f1(split.y_test, predictions)
         resources = estimate_adaflow_resources(

@@ -3,31 +3,40 @@
 #include "../common/packetdt_headers.p4"
 #include "../common/packetdt_model.p4inc"
 #include "../common/packetdt_layout.p4inc"
-#include "../common/packetdt_entry_type.p4inc"
+#include "../common/packetdt_tofino_features.p4inc"
 
 @pragma pa_auto_init_metadata
 
 const bit<32> FLOW_BANK_SIZE = 32w32768;
+const bit<32> FLOW_STATE_SIZE = 32w65536;
 
+@pa_container_size("ingress", "ig_md.owner_word", 32)
+@pa_container_size("ingress", "ig_md.owner_candidate", 32)
 struct metadata_t {
     bit<32> low_addr;
     bit<32> high_addr;
     bit<16> low_port;
     bit<16> high_port;
-    bit<1> packet_low_to_high;
     bit<15> index0;
     bit<15> index1;
+    bit<16> selected_index;
     bit<16> fingerprint;
-    bit<1> forward;
+    bit<32> owner_word;
+    bit<32> owner_candidate;
+    bit<16> packet_src_port;
+    bit<1> initiator_addr_match;
+    bit<1> initiator_port_match;
     bit<1> state_valid;
     bit<2> state_status;
     bit<1> packet_psh;
     bit<1> packet_fin;
     bit<16> packet_length;
+    bit<16> packet_length_region;
+    bit<16> fwd_packet_length_region;
     bit<8> class_id;
     bit<2> mismatch_increment;
     bit<32> counter_value;
-    flow_features_t features;
+    tofino_flow_features_t features;
 }
 
 struct empty_headers_t { }
@@ -79,10 +88,18 @@ control SwitchIngress(
     Hash<bit<15>>(HashAlgorithm_t.CRC16) index_hash1;
     Hash<bit<16>>(HashAlgorithm_t.CRC16) fingerprint_hash;
 
-    // One canonical packed entry per choice makes ownership validation and
-    // update one atomic RegisterAction operation.
-    Register<packetdt_entry_t, bit<15>>(FLOW_BANK_SIZE, 0) flow_bank0;
-    Register<packetdt_entry_t, bit<15>>(FLOW_BANK_SIZE, 0) flow_bank1;
+    // Tofino 1 stateful ALUs return one 8/16/32-bit lane. Ownership uses two
+    // probe banks; feature state uses a shared address with a bank-select bit.
+    Register<bit<32>, bit<15>>(FLOW_BANK_SIZE, 32w0) owner_bank0;
+    Register<bit<32>, bit<15>>(FLOW_BANK_SIZE, 32w0) owner_bank1;
+    Register<bit<8>, bit<16>>(FLOW_STATE_SIZE, 8w0) packet_length_max_state;
+    Register<bit<8>, bit<16>>(FLOW_STATE_SIZE, 8w0) psh_flag_count_state;
+    Register<bit<16>, bit<16>>(FLOW_STATE_SIZE, 16w0) total_fwd_length_state;
+    Register<bit<16>, bit<16>>(FLOW_STATE_SIZE, 16w0) fin_flag_count_state;
+    Register<bit<8>, bit<16>>(FLOW_STATE_SIZE, 8w0) fwd_packet_length_max_state;
+    Register<bit<16>, bit<16>>(FLOW_STATE_SIZE, 16w0) total_bwd_packets_state;
+    Register<bit<32>, bit<16>>(FLOW_STATE_SIZE, 32w0) initiator_addr_state;
+    Register<bit<16>, bit<16>>(FLOW_STATE_SIZE, 16w0) initiator_port_state;
 
     Register<bit<32>, bit<1>>(1, 32w0) packetdt_allocations;
     Register<bit<32>, bit<1>>(1, 32w0) packetdt_fingerprint_mismatches;
@@ -110,78 +127,109 @@ control SwitchIngress(
         }
     };
 
-    RegisterAction<packetdt_entry_t, bit<15>, bit<2>>(flow_bank0) access_bank0 = {
-        void apply(inout packetdt_entry_t value, out bit<2> result) {
-            bit<16> incoming_region;
-            bit<17> total;
-            result = PACKETDT_STATUS_NOT_PROCESSED;
-            if (value[PACKETDT_VALID_BIT:PACKETDT_VALID_BIT] == 0) {
-                value = 0;
-                value[PACKETDT_FINGERPRINT_MSB:PACKETDT_FINGERPRINT_LSB] = meta.fingerprint;
-                value[PACKETDT_DIRECTION_BIT:PACKETDT_DIRECTION_BIT] = meta.packet_low_to_high;
-                value[PACKETDT_VALID_BIT:PACKETDT_VALID_BIT] = 1;
-                meta.forward = 1;
-#include "../common/packetdt_update_value.p4inc"
-                result = PACKETDT_STATUS_ALLOCATED;
-            } else if (value[PACKETDT_FINGERPRINT_MSB:PACKETDT_FINGERPRINT_LSB] == meta.fingerprint) {
-                meta.forward = (bit<1>)(value[PACKETDT_DIRECTION_BIT:PACKETDT_DIRECTION_BIT] == meta.packet_low_to_high);
-#include "../common/packetdt_update_value.p4inc"
-                result = PACKETDT_STATUS_MATCH;
+    RegisterAction<bit<32>, bit<15>, bit<32>>(owner_bank0) access_owner_bank0 = {
+        void apply(inout bit<32> value, out bit<32> result) {
+            result = value;
+            if (value == 0) {
+                value = meta.owner_candidate;
             }
         }
     };
 
-    RegisterAction<packetdt_entry_t, bit<15>, bit<2>>(flow_bank1) access_bank1 = {
-        void apply(inout packetdt_entry_t value, out bit<2> result) {
-            bit<16> incoming_region;
-            bit<17> total;
-            result = PACKETDT_STATUS_NOT_PROCESSED;
-            if (value[PACKETDT_VALID_BIT:PACKETDT_VALID_BIT] == 0) {
-                value = 0;
-                value[PACKETDT_FINGERPRINT_MSB:PACKETDT_FINGERPRINT_LSB] = meta.fingerprint;
-                value[PACKETDT_DIRECTION_BIT:PACKETDT_DIRECTION_BIT] = meta.packet_low_to_high;
-                value[PACKETDT_VALID_BIT:PACKETDT_VALID_BIT] = 1;
-                meta.forward = 1;
-#include "../common/packetdt_update_value.p4inc"
-                result = PACKETDT_STATUS_ALLOCATED;
-            } else if (value[PACKETDT_FINGERPRINT_MSB:PACKETDT_FINGERPRINT_LSB] == meta.fingerprint) {
-                meta.forward = (bit<1>)(value[PACKETDT_DIRECTION_BIT:PACKETDT_DIRECTION_BIT] == meta.packet_low_to_high);
-#include "../common/packetdt_update_value.p4inc"
-                result = PACKETDT_STATUS_MATCH;
+    RegisterAction<bit<32>, bit<15>, bit<32>>(owner_bank1) access_owner_bank1 = {
+        void apply(inout bit<32> value, out bit<32> result) {
+            result = value;
+            if (value == 0) {
+                value = meta.owner_candidate;
             }
         }
+    };
+    RegisterAction<bit<32>, bit<16>, bit<1>>(initiator_addr_state) write_initiator_addr = {
+        void apply(inout bit<32> value, out bit<1> result) {
+            value = hdr.ipv4.src_addr;
+            result = 1;
+        }
+    };
+    RegisterAction<bit<32>, bit<16>, bit<1>>(initiator_addr_state) match_initiator_addr = {
+        void apply(inout bit<32> value, out bit<1> result) {
+            if (value == hdr.ipv4.src_addr) { result = 1; } else { result = 0; }
+        }
+    };
+    RegisterAction<bit<16>, bit<16>, bit<1>>(initiator_port_state) write_initiator_port = {
+        void apply(inout bit<16> value, out bit<1> result) {
+            value = meta.packet_src_port;
+            result = 1;
+        }
+    };
+    RegisterAction<bit<16>, bit<16>, bit<1>>(initiator_port_state) match_initiator_port = {
+        void apply(inout bit<16> value, out bit<1> result) {
+            if (value == meta.packet_src_port) { result = 1; } else { result = 0; }
+        }
+    };
+
+
+    RegisterAction<bit<8>, bit<16>, bit<8>>(packet_length_max_state) update_packet_length_max = {
+        void apply(inout bit<8> value, out bit<8> result) {
+            if (value < (bit<8>) meta.packet_length_region) {
+                value = (bit<8>) meta.packet_length_region;
+            }
+            result = value;
+        }
+    };
+    RegisterAction<bit<8>, bit<16>, bit<8>>(psh_flag_count_state) update_psh_flag_count = {
+        void apply(inout bit<8> value, out bit<8> result) {
+            if (meta.packet_psh == 1 && value < (bit<8>) CAP_PSH_FLAG_COUNT) {
+                value = value + 1;
+            }
+            result = value;
+        }
+    };
+    RegisterAction<bit<16>, bit<16>, bit<16>>(total_fwd_length_state) update_total_fwd_length = {
+        void apply(inout bit<16> value, out bit<16> result) {
+            if (meta.packet_length >= CAP_TOTAL_FWD_LENGTH) {
+                value = CAP_TOTAL_FWD_LENGTH;
+            } else if (value >= CAP_TOTAL_FWD_LENGTH - meta.packet_length) {
+                value = CAP_TOTAL_FWD_LENGTH;
+            } else {
+                value = value + meta.packet_length;
+            }
+            result = value;
+        }
+    };
+    RegisterAction<bit<16>, bit<16>, bit<16>>(total_fwd_length_state) read_total_fwd_length = {
+        void apply(inout bit<16> value, out bit<16> result) { result = value; }
+    };
+    RegisterAction<bit<16>, bit<16>, bit<16>>(fin_flag_count_state) update_fin_flag_count = {
+        void apply(inout bit<16> value, out bit<16> result) {
+            if (meta.packet_fin == 1 && value < CAP_FIN_FLAG_COUNT) {
+                value = value + 1;
+            }
+            result = value;
+        }
+    };
+    RegisterAction<bit<8>, bit<16>, bit<8>>(fwd_packet_length_max_state) update_fwd_packet_length_max = {
+        void apply(inout bit<8> value, out bit<8> result) {
+            if (value < (bit<8>) meta.fwd_packet_length_region) {
+                value = (bit<8>) meta.fwd_packet_length_region;
+            }
+            result = value;
+        }
+    };
+    RegisterAction<bit<8>, bit<16>, bit<8>>(fwd_packet_length_max_state) read_fwd_packet_length_max = {
+        void apply(inout bit<8> value, out bit<8> result) { result = value; }
+    };
+    RegisterAction<bit<16>, bit<16>, bit<16>>(total_bwd_packets_state) update_total_bwd_packets = {
+        void apply(inout bit<16> value, out bit<16> result) {
+            if (value < CAP_TOTAL_BWD_PACKETS) { value = value + 1; }
+            result = value;
+        }
+    };
+    RegisterAction<bit<16>, bit<16>, bit<16>>(total_bwd_packets_state) read_total_bwd_packets = {
+        void apply(inout bit<16> value, out bit<16> result) { result = value; }
     };
 
     action set_class(bit<8> class_id) { meta.class_id = class_id; }
 
-    action canonicalize() {
-        if (hdr.ipv4.src_addr < hdr.ipv4.dst_addr ||
-            (hdr.ipv4.src_addr == hdr.ipv4.dst_addr &&
-             (hdr.tcp.isValid() && hdr.tcp.src_port <= hdr.tcp.dst_port ||
-              hdr.udp.isValid() && hdr.udp.src_port <= hdr.udp.dst_port))) {
-            meta.low_addr = hdr.ipv4.src_addr;
-            meta.high_addr = hdr.ipv4.dst_addr;
-            meta.packet_low_to_high = 1;
-            if (hdr.tcp.isValid()) {
-                meta.low_port = hdr.tcp.src_port;
-                meta.high_port = hdr.tcp.dst_port;
-            } else {
-                meta.low_port = hdr.udp.src_port;
-                meta.high_port = hdr.udp.dst_port;
-            }
-        } else {
-            meta.low_addr = hdr.ipv4.dst_addr;
-            meta.high_addr = hdr.ipv4.src_addr;
-            meta.packet_low_to_high = 0;
-            if (hdr.tcp.isValid()) {
-                meta.low_port = hdr.tcp.dst_port;
-                meta.high_port = hdr.tcp.src_port;
-            } else {
-                meta.low_port = hdr.udp.dst_port;
-                meta.high_port = hdr.udp.src_port;
-            }
-        }
-    }
 
     action tcp_payload_40() { meta.packet_length = hdr.ipv4.total_len - 40; }
     action tcp_payload_44() { meta.packet_length = hdr.ipv4.total_len - 44; }
@@ -214,6 +262,106 @@ control SwitchIngress(
         }
     }
 
+    action set_packet_length_region(bit<16> region) {
+        meta.packet_length_region = region;
+    }
+    action set_fwd_packet_length_region(bit<16> region) {
+        meta.fwd_packet_length_region = region;
+    }
+
+    table encode_packet_length_max {
+        key = { meta.packet_length : range; }
+        actions = { set_packet_length_region; }
+        size = PACKETDT_PACKET_MAX_REGION_COUNT;
+        default_action = set_packet_length_region(16w0);
+        const entries = {
+#include "../common/packetdt_packet_max_entries.p4inc"
+        }
+    }
+
+    table encode_fwd_packet_length_max {
+        key = { meta.packet_length : range; }
+        actions = { set_fwd_packet_length_region; }
+        size = PACKETDT_FWD_PACKET_MAX_REGION_COUNT;
+        default_action = set_fwd_packet_length_region(16w0);
+        const entries = {
+#include "../common/packetdt_fwd_packet_max_entries.p4inc"
+        }
+    }
+
+    action update_forward_total_length() {
+        meta.features.total_fwd_length =
+            (bit<PACKETDT_WIDTH_TOTAL_FWD_LENGTH>) update_total_fwd_length.execute(meta.selected_index);
+    }
+    action read_forward_total_length() {
+        meta.features.total_fwd_length =
+            (bit<PACKETDT_WIDTH_TOTAL_FWD_LENGTH>) read_total_fwd_length.execute(meta.selected_index);
+    }
+    action update_forward_packet_max() {
+        meta.features.fwd_packet_length_max =
+            (bit<PACKETDT_WIDTH_FWD_PACKET_LENGTH_MAX>) update_fwd_packet_length_max.execute(meta.selected_index);
+    }
+    action read_forward_packet_max() {
+        meta.features.fwd_packet_length_max =
+            (bit<PACKETDT_WIDTH_FWD_PACKET_LENGTH_MAX>) read_fwd_packet_length_max.execute(meta.selected_index);
+    }
+    action read_backward_packet_count() {
+        meta.features.total_bwd_packets =
+            (bit<PACKETDT_WIDTH_TOTAL_BWD_PACKETS>) read_total_bwd_packets.execute(meta.selected_index);
+    }
+    action update_backward_packet_count() {
+        meta.features.total_bwd_packets =
+            (bit<PACKETDT_WIDTH_TOTAL_BWD_PACKETS>) update_total_bwd_packets.execute(meta.selected_index);
+    }
+
+    table select_total_fwd_length_update {
+        key = {
+            meta.initiator_addr_match : exact;
+            meta.initiator_port_match : exact;
+        }
+        actions = { update_forward_total_length; read_forward_total_length; NoAction; }
+        size = 4;
+        const default_action = NoAction;
+        const entries = {
+            (1w0, 1w0) : read_forward_total_length();
+            (1w0, 1w1) : read_forward_total_length();
+            (1w1, 1w0) : read_forward_total_length();
+            (1w1, 1w1) : update_forward_total_length();
+        }
+    }
+
+    table select_fwd_packet_max_update {
+        key = {
+            meta.initiator_addr_match : exact;
+            meta.initiator_port_match : exact;
+        }
+        actions = { update_forward_packet_max; read_forward_packet_max; NoAction; }
+        size = 4;
+        const default_action = NoAction;
+        const entries = {
+            (1w0, 1w0) : read_forward_packet_max();
+            (1w0, 1w1) : read_forward_packet_max();
+            (1w1, 1w0) : read_forward_packet_max();
+            (1w1, 1w1) : update_forward_packet_max();
+        }
+    }
+
+    table select_bwd_packet_count_update {
+        key = {
+            meta.initiator_addr_match : exact;
+            meta.initiator_port_match : exact;
+        }
+        actions = { read_backward_packet_count; update_backward_packet_count; NoAction; }
+        size = 4;
+        const default_action = NoAction;
+        const entries = {
+            (1w0, 1w0) : update_backward_packet_count();
+            (1w0, 1w1) : update_backward_packet_count();
+            (1w1, 1w0) : update_backward_packet_count();
+            (1w1, 1w1) : read_backward_packet_count();
+        }
+    }
+
     table classify {
         key = {
             meta.features.packet_length_max : range;
@@ -224,15 +372,15 @@ control SwitchIngress(
             meta.features.total_bwd_packets : range;
         }
         actions = { set_class; }
-        size = PACKETDT_RULE_COUNT;
+        // Range expansion needs more TCAM slots than the logical leaf count.
+        size = 512;
         default_action = set_class(CLASS_BENIGN);
         const entries = {
-#include "../common/packetdt_entries.p4inc"
+#include "../common/packetdt_tofino_entries.p4inc"
         }
     }
 
     apply {
-        bit<2> probe_result;
         ig_tm_md.ucast_egress_port = ig_intr_md.ingress_port;
         meta.class_id = CLASS_BENIGN;
         meta.state_valid = 0;
@@ -249,7 +397,20 @@ control SwitchIngress(
             } else {
                 meta.packet_length = hdr.udp.length - 8;
             }
-            canonicalize();
+            encode_packet_length_max.apply();
+            encode_fwd_packet_length_max.apply();
+
+            meta.low_addr = hdr.ipv4.src_addr ^ hdr.ipv4.dst_addr;
+            meta.high_addr = hdr.ipv4.src_addr + hdr.ipv4.dst_addr;
+            if (hdr.tcp.isValid()) {
+                meta.low_port = hdr.tcp.src_port ^ hdr.tcp.dst_port;
+                meta.high_port = hdr.tcp.src_port + hdr.tcp.dst_port;
+                meta.packet_src_port = hdr.tcp.src_port;
+            } else {
+                meta.low_port = hdr.udp.src_port ^ hdr.udp.dst_port;
+                meta.high_port = hdr.udp.src_port + hdr.udp.dst_port;
+                meta.packet_src_port = hdr.udp.src_port;
+            }
             meta.index0 = index_hash0.get({ meta.low_addr, meta.high_addr,
                 hdr.ipv4.protocol, meta.low_port, meta.high_port, 8w0x31 });
             meta.index1 = index_hash1.get({ meta.low_addr, meta.high_addr,
@@ -257,26 +418,63 @@ control SwitchIngress(
             meta.fingerprint = fingerprint_hash.get({ meta.low_addr, meta.high_addr,
                 hdr.ipv4.protocol, meta.low_port, meta.high_port });
 
-            probe_result = access_bank0.execute(meta.index0);
-            if (probe_result == PACKETDT_STATUS_NOT_PROCESSED) {
+            meta.owner_candidate = 0;
+            meta.owner_candidate[16:16] = 1;
+            meta.owner_candidate[15:0] = meta.fingerprint;
+            meta.owner_word = access_owner_bank0.execute(meta.index0);
+            if (meta.owner_word == 0) {
+                meta.selected_index = (bit<16>) meta.index0;
+                meta.state_valid = 1;
+                meta.state_status = PACKETDT_STATUS_ALLOCATED;
+            } else if ((bit<16>) meta.owner_word == meta.fingerprint) {
+                meta.selected_index = (bit<16>) meta.index0;
+                meta.state_valid = 1;
+                meta.state_status = PACKETDT_STATUS_MATCH;
+            } else {
                 meta.mismatch_increment = 1;
-                probe_result = access_bank1.execute(meta.index1);
-                if (probe_result == PACKETDT_STATUS_NOT_PROCESSED) {
+                meta.owner_word = access_owner_bank1.execute(meta.index1);
+                if (meta.owner_word == 0) {
+                    meta.selected_index = (bit<16>) meta.index1 | 16w0x8000;
+                    meta.state_valid = 1;
+                    meta.state_status = PACKETDT_STATUS_ALLOCATED;
+                } else if ((bit<16>) meta.owner_word == meta.fingerprint) {
+                    meta.selected_index = (bit<16>) meta.index1 | 16w0x8000;
+                    meta.state_valid = 1;
+                    meta.state_status = PACKETDT_STATUS_MATCH;
+                } else {
                     meta.mismatch_increment = 2;
                     meta.counter_value = count_collision.execute(1w0);
                     meta.counter_value = count_fallback.execute(1w0);
                     meta.state_status = PACKETDT_STATUS_FALLBACK_COLLISION;
                 }
             }
+
             if (meta.mismatch_increment != 0) {
                 meta.counter_value = count_mismatch.execute(1w0);
             }
-            if (probe_result != PACKETDT_STATUS_NOT_PROCESSED) {
-                meta.state_valid = 1;
-                meta.state_status = probe_result;
-                if (probe_result == PACKETDT_STATUS_ALLOCATED) {
+            if (meta.state_valid == 1) {
+                if (meta.state_status == PACKETDT_STATUS_ALLOCATED) {
                     meta.counter_value = count_allocation.execute(1w0);
+                    meta.initiator_addr_match =
+                        write_initiator_addr.execute(meta.selected_index);
+                    meta.initiator_port_match =
+                        write_initiator_port.execute(meta.selected_index);
+                } else {
+                    meta.initiator_addr_match =
+                        match_initiator_addr.execute(meta.selected_index);
+                    meta.initiator_port_match =
+                        match_initiator_port.execute(meta.selected_index);
                 }
+
+                meta.features.packet_length_max =
+                    (bit<PACKETDT_WIDTH_PACKET_LENGTH_MAX>) update_packet_length_max.execute(meta.selected_index);
+                meta.features.psh_flag_count =
+                    (bit<PACKETDT_WIDTH_PSH_FLAG_COUNT>) update_psh_flag_count.execute(meta.selected_index);
+                meta.features.fin_flag_count =
+                    (bit<PACKETDT_WIDTH_FIN_FLAG_COUNT>) update_fin_flag_count.execute(meta.selected_index);
+                select_total_fwd_length_update.apply();
+                select_fwd_packet_max_update.apply();
+                select_bwd_packet_count_update.apply();
                 classify.apply();
             }
 
@@ -310,7 +508,10 @@ parser EmptyEgressParser(
         out empty_headers_t hdr,
         out empty_metadata_t meta,
         out egress_intrinsic_metadata_t eg_intr_md) {
-    state start { transition accept; }
+    state start {
+        pkt.extract(eg_intr_md);
+        transition accept;
+    }
 }
 
 control EmptyEgress(

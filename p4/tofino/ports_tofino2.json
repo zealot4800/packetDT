@@ -1,0 +1,9 @@
+{
+  "PortToVeth": [
+    {
+      "device_port": 8,
+      "veth1": 0,
+      "veth2": 1
+    }
+  ]
+}
