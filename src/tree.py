@@ -9,7 +9,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from sklearn.metrics import f1_score
+from sklearn.metrics import f1_score, precision_recall_fscore_support
 from sklearn.tree import DecisionTreeClassifier
 
 from .data import DatasetSplit
@@ -25,13 +25,27 @@ METRICS_COLUMNS = [
     "flows_used",
     "test_samples",
     "macro_f1",
+    "weighted_f1",
     "max_depth",
     "tree_nodes",
     "num_thresholds",
     "num_features",
     "feature_state_bits",
+    "metadata_bits",
+    "logical_entry_bits",
     "aligned_entry_bits",
+    "register_words_per_flow",
     "estimated_flow_capacity",
+    "feature_table_entries",
+    "tree_table_entries",
+    "total_table_entries",
+    "tcam_blocks",
+    "tcam_stages",
+    "tcam_capacity_mb",
+    "tcam_memory_mb",
+    "within_tcam_capacity",
+    "within_stage_budget",
+    "within_backend_limits",
     "target_feasible",
 ]
 
@@ -43,6 +57,7 @@ class ModelResult:
     target: str
     seed: int
     macro_f1: float | None
+    weighted_f1: float | None
     max_depth: int | None
     num_features: int | None
     tree_nodes: int | None = None
@@ -79,6 +94,7 @@ class ModelResult:
             "flows_used": "",
             "test_samples": values["test_samples"],
             "macro_f1": values["macro_f1"],
+            "weighted_f1": values["weighted_f1"],
             "max_depth": values["max_depth"],
             "num_features": values["num_features"],
             "num_partitions": values["num_partitions"],
@@ -94,6 +110,7 @@ class ModelResult:
                     "seed",
                     "test_samples",
                     "macro_f1",
+                    "weighted_f1",
                     "max_depth",
                     "num_features",
                     "num_partitions",
@@ -110,6 +127,7 @@ class ModelResult:
         target: str,
         seed: int,
         macro_f1: float,
+        weighted_f1: float,
         max_depth: int,
         num_features: int,
         test_samples: int,
@@ -127,6 +145,7 @@ class ModelResult:
             target=target,
             seed=seed,
             macro_f1=macro_f1,
+            weighted_f1=weighted_f1,
             max_depth=max_depth,
             num_features=num_features,
             test_samples=test_samples,
@@ -168,26 +187,19 @@ def select_top_k_features(
     max_features: int,
     seed: int,
     candidate_features: list[str] | None = None,
+    sample_weight: pd.Series | None = None,
 ) -> list[str]:
     candidates = candidate_features or list(X_train.columns)
     if not candidates:
         raise ValueError("no candidate features available")
-    selector = fit_tree(X_train[candidates], y_train, min(5, max(1, len(candidates))), seed)
+    selector = fit_tree(
+        X_train[candidates], y_train, min(5, max(1, len(candidates))), seed,
+        sample_weight=sample_weight,
+    )
     ranked = pd.DataFrame(
         {"feature": candidates, "importance": selector.feature_importances_}
     ).sort_values(["importance", "feature"], ascending=[False, True])
     return ranked.head(max_features)["feature"].tolist()
-
-
-def fit_selected_tree(
-    split: DatasetSplit, max_features: int, max_depth: int, seed: int
-) -> tuple[DecisionTreeClassifier, list[str]]:
-    selected = select_top_k_features(split.X_train, split.y_train, max_features, seed)
-    model = fit_tree(
-        split.X_train[selected], split.y_train, max_depth, seed,
-        sample_weight=split.train_sample_weights,
-    )
-    return model, selected
 
 
 def extract_tree_nodes(model: DecisionTreeClassifier, feature_names: list[str]) -> list[dict[str, Any]]:
@@ -227,8 +239,37 @@ def predict_with_path(model: DecisionTreeClassifier, X: pd.DataFrame) -> tuple[n
     return predictions, paths
 
 
-def calculate_macro_f1(y_true: pd.Series, y_pred: np.ndarray) -> float:
-    return float(f1_score(y_true, y_pred, average="macro", zero_division=0))
+def calculate_macro_f1(y_true: pd.Series | np.ndarray, y_pred: np.ndarray) -> float:
+    """Average over labels present in truth; unsupported labels are not scored."""
+    labels = np.unique(np.asarray(y_true))
+    if not len(labels):
+        return 0.0
+    return float(f1_score(y_true, y_pred, labels=labels, average="macro", zero_division=0))
+
+
+def calculate_weighted_f1(y_true: pd.Series | np.ndarray, y_pred: np.ndarray) -> float:
+    return float(f1_score(y_true, y_pred, average="weighted", zero_division=0))
+
+
+def save_class_metrics(path: Path, y_true: pd.Series | np.ndarray, y_pred: np.ndarray) -> None:
+    """Save per-label quality and support, including predicted-only labels."""
+    truth = np.asarray(y_true)
+    pred = np.asarray(y_pred)
+    labels = np.unique(np.concatenate([truth, pred]))
+    precision, recall, scores, support = precision_recall_fscore_support(
+        truth, pred, labels=labels, zero_division=0,
+    )
+    frame = pd.DataFrame({
+        "label": labels.astype(str),
+        "test_support": support.astype(int),
+        "predicted_count": [(pred == label).sum() for label in labels],
+        "precision": precision,
+        "recall": recall,
+        "f1": scores,
+        "included_in_macro": support > 0,
+    })
+    path.parent.mkdir(parents=True, exist_ok=True)
+    frame.to_csv(path, index=False)
 
 
 def serialize_tree(model: DecisionTreeClassifier, feature_names: list[str]) -> dict[str, Any]:
@@ -250,6 +291,7 @@ def write_metrics_rows(
     rows: list[dict[str, Any]],
     *,
     replace_scope: str,
+    preserve_other_scopes: bool = True,
 ) -> None:
     if not rows:
         return
@@ -257,10 +299,10 @@ def write_metrics_rows(
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     existing = pd.DataFrame(columns=METRICS_COLUMNS)
-    if output_path.exists():
+    if preserve_other_scopes and output_path.exists():
         candidate = pd.read_csv(output_path)
-        if list(candidate.columns) == METRICS_COLUMNS:
-            existing = candidate[candidate["scope"] != replace_scope].copy()
+        if set(candidate.columns).issubset(METRICS_COLUMNS) and {"scope", "macro_f1", "weighted_f1"}.issubset(candidate.columns):
+            existing = candidate[candidate["scope"] != replace_scope].reindex(columns=METRICS_COLUMNS).copy()
 
     new_rows = pd.DataFrame(rows, columns=METRICS_COLUMNS)
     combined = pd.concat([existing, new_rows], ignore_index=True)
@@ -276,7 +318,6 @@ def write_metrics_rows(
     temporary_path = output_path.with_suffix(".tmp.csv")
     combined.to_csv(temporary_path, index=False, encoding="utf-8")
     temporary_path.replace(output_path)
-    remove_auxiliary_csvs(output_path.parent)
 
 
 def _validate_metrics_rows(
@@ -295,9 +336,10 @@ def _validate_metrics_rows(
         seed = _required_int(row, "seed", position)
         if seed <= 0:
             raise ValueError(f"metrics row {position} seed must be positive")
-        macro_f1 = _required_float(row, "macro_f1", position)
-        if not 0.0 <= macro_f1 <= 1.0:
-            raise ValueError(f"metrics row {position} macro_f1 must be in [0, 1]")
+        for metric in ("macro_f1", "weighted_f1"):
+            score = _required_float(row, metric, position)
+            if not 0.0 <= score <= 1.0:
+                raise ValueError(f"metrics row {position} {metric} must be in [0, 1]")
         for field in ["test_samples"]:
             if _required_int(row, field, position) <= 0:
                 raise ValueError(f"metrics row {position} {field} must be positive")
@@ -348,13 +390,7 @@ def _required_bool(row: dict[str, Any], field: str, position: int) -> bool:
     raise ValueError(f"metrics row {position} {field} must be boolean")
 
 
-def remove_auxiliary_csvs(output_dir: Path) -> None:
-    for path in output_dir.glob("*.csv"):
-        if path.name != "metrics.csv":
-            path.unlink()
-
-
-def save_model_artifacts(output_dir: Path, result: ModelResult, model_payload: Any) -> None:
+def save_model_artifacts(output_dir: Path, result: ModelResult, model_payload: Any, *, config=None) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     write_metrics_rows(
         output_dir / "metrics.csv",

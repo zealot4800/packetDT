@@ -19,24 +19,108 @@ experiment:
 scaling:
   requested_flows: [10000, 50000, 100000, 250000, 500000, 750000, 1000000]
 
+# SpliDT: 500 initial samples + 1000 BO iterations x 16 = 16,500 nominal evaluations.
+# Three active cut regions produce four partitions using the existing p4 data.
 splidt:
-  max_depth: 15
-  features_per_partition: 4
-  partition_sizes: [4, 4, 4, 3]
+  partition_counts:
+  - 4
+  hypermapper:
+    scenario:
+      hypermapper_mode:
+        mode: client-server
+      design_of_experiment:
+        doe_type: random sampling
+        number_of_samples: 500
+      output_data_file: output_samples.csv
+      log_file: hypermapper_log.log
+      input_parameters:
+        depth:
+          parameter_type: integer
+          values:
+          - 10
+          - 50
+        features_per_partition:
+          parameter_type: ordinal
+          values:
+          - 2
+          - 3
+          - 4
+        c1:
+          parameter_type: ordinal
+          values:
+          - 0.1
+          - 0.2
+          - 0.3
+          - 0.4
+          - 0.5
+          - 0.6
+          - 0.7
+          - 0.8
+          - 0.9
+          - 1.0
+        c2:
+          parameter_type: ordinal
+          values:
+          - 0.0
+        c3:
+          parameter_type: ordinal
+          values:
+          - 0.1
+          - 0.2
+          - 0.3
+          - 0.4
+          - 0.5
+          - 0.6
+          - 0.7
+          - 0.8
+          - 0.9
+          - 1.0
+        c4:
+          parameter_type: ordinal
+          values:
+          - 0.0
+        c5:
+          parameter_type: ordinal
+          values:
+          - 0.1
+          - 0.2
+          - 0.3
+          - 0.4
+          - 0.5
+          - 0.6
+          - 0.7
+          - 0.8
+          - 0.9
+          - 1.0
+        c6:
+          parameter_type: ordinal
+          values:
+          - 0.0
+      optimization_objectives:
+      - f1_score
+      - num_flows
+      check_feasibility: false
+      optimization_iterations: 1000
+      evaluations_per_optimization_iteration: 16
+      optimization_method: bayesian_optimization
+      bayesian_optimization:
+        acquisition_function: EI
+        scalarization_method: tchebyshev
 
 llsy:
   max_depth: 15
-  max_features: 7
   packet_index: 1
 
 netbeacon:
   max_depth: 15
-  max_features: 7
+  max_features: 10
   phases: [2, 4, 8, 16, 32]
+  determination_thresholds: [0.8, 0.8, 0.8, 0.8, 0.8]
+  long_flow_cutoff: 32
+  stateless_features: ["Dst Port"]
 
 adaflow:
   max_depth: 15
-  max_features: 7
   trigger_packet: 4
   phase_delta: 2
   num_dense_phases: 15
@@ -44,12 +128,22 @@ adaflow:
 
 leo:
   max_depth: 15
-  max_features: 7
+  max_features: 10
+  max_leaves: 1024
+  subtree_nodes: 3
 
 packetdt:
-  max_depth: 15
-  max_features: 6
-  max_accuracy_loss: 0.001
+  # 6 depths x 4 leaf sizes x 4 leaf limits x 5 weighting powers x 4 pruning strengths = 1,920 candidates.
+  total_time_limit_seconds: 14400
+  max_depth: 20
+  reference_depths: [8, 10, 12, 15, 18, 20]
+  min_samples_leaf_values: [1, 2, 5, 10]
+  max_leaf_nodes_values: [512, 1024, 2048, 4096]
+  class_weight_powers: [1.0, 0.75, 0.5, 0.25, 0.0]
+  ccp_alpha_values: [0.0, 0.000001, 0.00001, 0.0001]
+  class_costs: {}
+  max_features: 20
+  max_accuracy_loss: 0.0
   fingerprint_bits: 16
   direction_bits: 1
   valid_bits: 1

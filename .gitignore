@@ -3,6 +3,11 @@
 __pycache__/
 *.py[cod]
 /dataset/
+/dataset_macro_v1/
+/dataset_original_pre_macro_*/
+/.dataset_macro_stage_*/
+/dataset_pre_invalid_cleanup_*/
+/.dataset_invalid_cleanup_stage_*/
 /logs/
 /models/
 /results/
@@ -11,3 +16,9 @@ __pycache__/
 /zlog-cfg-cur
 plots/*
 p4/tofino/RESOURCE_REPORT.md
+src/packetdt.egg-info/*
+.ipcache/
+.Xil/
+*.log
+p4/tools/
+*.pdf

@@ -7,6 +7,8 @@ import pickle
 from pathlib import Path
 from typing import Any
 
+from regions import compile_regions, validate_region_partition
+
 
 P4_FEATURES = (
     "Packet Length Max",
@@ -297,44 +299,23 @@ def _state_access_include(layout: dict[str, Any], *, pack: bool) -> str:
 
 
 def _leaf_ranges(
-    compiler: dict[str, Any], caps: dict[str, int]
+    compiler: dict[str, Any]
 ) -> list[tuple[list[tuple[int, int]], int, int]]:
-    nodes = {node["node_id"]: node for node in compiler["tree"]["nodes"]}
-    class_ids = compiler["class_ids"]
-    leaves: list[tuple[list[tuple[int, int]], int, int]] = []
-    initial = {feature: (0, caps[feature]) for feature in P4_FEATURES}
-
-    def visit(node_id: int, bounds: dict[str, tuple[int, int]]) -> None:
-        node = nodes[node_id]
-        if node["is_leaf"]:
-            leaves.append(
-                ([bounds[feature] for feature in P4_FEATURES], class_ids[node["prediction"]], node_id)
-            )
-            return
-
-        feature = node["feature"]
-        if feature not in bounds:
-            raise ValueError(f"tree uses unsupported P4 feature: {feature}")
-        low, high = bounds[feature]
-        spec = compiler["feature_specs"][feature]
-        if spec["representation"] == "threshold_region":
-            split = spec["thresholds"].index(node["threshold"])
-        else:
-            split = math.floor(node["threshold"])
-
-        left_high = min(high, split)
-        if low <= left_high:
-            left = dict(bounds)
-            left[feature] = (low, left_high)
-            visit(node["left_child"], left)
-
-        right_low = max(low, split + 1)
-        if right_low <= high:
-            right = dict(bounds)
-            right[feature] = (right_low, high)
-            visit(node["right_child"], right)
-
-    visit(0, initial)
+    specs = compiler["feature_specs"]
+    features = compiler["features"]
+    expected = compile_regions(compiler["tree"], specs, features)
+    regions = compiler.get("classification_regions", expected)
+    if regions != expected:
+        raise ValueError("saved classification regions disagree with the optimized tree")
+    validate_region_partition(regions, specs, features)
+    leaves = [
+        (
+            [tuple(region["bounds"].get(feature, (0, 0))) for feature in P4_FEATURES],
+            compiler["class_ids"][region["prediction"]],
+            region["leaf_id"],
+        )
+        for region in regions
+    ]
     return leaves
 
 
@@ -522,6 +503,12 @@ def generate(compiler_path: Path, output_dir: Path) -> tuple[Path, Path, Path, i
     compiler = _load_compiler(compiler_path)
     if compiler.get("model") != "PacketDT":
         raise ValueError("compiler artifact is not a PacketDT model")
+    if compiler.get("compiler") == "packetdt-snapshot-comparison":
+        raise ValueError(
+            "this PacketDT artifact uses externally computed snapshot features; "
+            "BMv2 and Tofino require a model trained with the online features "
+            "implemented by the P4 pipeline"
+        )
     if compiler.get("compiler") != "packetdt-compact-state":
         raise ValueError("compiler artifact is not decision-sufficient PacketDT")
     if set(compiler.get("features", ())) - set(P4_FEATURES):
@@ -532,7 +519,7 @@ def generate(compiler_path: Path, output_dir: Path) -> tuple[Path, Path, Path, i
         raise ValueError("PacketDT P4 class IDs require at most 256 classes")
     layout = _state_layout(compiler)
     caps = _caps(compiler)
-    leaves = _leaf_ranges(compiler, caps)
+    leaves = _leaf_ranges(compiler)
     _validate_partition(leaves, caps)
 
     output_dir.mkdir(parents=True, exist_ok=True)

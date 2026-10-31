@@ -1,39 +1,97 @@
 #include <core.p4>
 #include <xsa.p4>
-#include "../common/packetdt_headers.p4"
-#include "../common/packetdt_model.p4inc"
-#include "../common/packetdt_layout.p4inc"
-#include "../common/packetdt_entry_type.p4inc"
 
-const bit<32> FLOW_BANK_SIZE = 32w32768;
+// PacketDT split: P4 parses/deparses packets and calculates payload length.
+// The RTL UserExtern owns canonical flow lookup, state updates, and decision-
+// tree inference so each packet is one atomic stateful transaction.
 
-struct metadata_t {
-    bit<32> low_addr;
-    bit<32> high_addr;
-    bit<16> low_port;
-    bit<16> high_port;
-    bit<1> packet_low_to_high;
-    bit<32> mix0;
-    bit<32> mix1;
-    bit<15> index0;
-    bit<15> index1;
-    bit<16> fingerprint;
-    bit<1> forward;
+const bit<16> ETHERTYPE_IPV4 = 0x0800;
+const bit<16> ETHERTYPE_PACKETDT = 0x88b5;
+const bit<8> IP_PROTOCOL_TCP = 6;
+const bit<8> IP_PROTOCOL_UDP = 17;
+
+header ethernet_t {
+    bit<48> dst_addr;
+    bit<48> src_addr;
+    bit<16> ether_type;
+}
+
+header packetdt_result_t {
+    bit<16> original_ether_type;
+    bit<8> class_id;
     bit<1> state_valid;
     bit<2> state_status;
+    bit<5> reserved;
+}
+
+header ipv4_t {
+    bit<4> version;
+    bit<4> ihl;
+    bit<8> diffserv;
+    bit<16> total_len;
+    bit<16> identification;
+    bit<3> flags;
+    bit<13> fragment_offset;
+    bit<8> ttl;
+    bit<8> protocol;
+    bit<16> hdr_checksum;
+    bit<32> src_addr;
+    bit<32> dst_addr;
+}
+
+header tcp_t {
+    bit<16> src_port;
+    bit<16> dst_port;
+    bit<32> seq_no;
+    bit<32> ack_no;
+    bit<4> data_offset;
+    bit<3> reserved;
+    bit<1> ns;
+    bit<1> cwr;
+    bit<1> ece;
+    bit<1> urg;
+    bit<1> ack;
+    bit<1> psh;
+    bit<1> rst;
+    bit<1> syn;
+    bit<1> fin;
+    bit<16> window;
+    bit<16> checksum;
+    bit<16> urgent_pointer;
+}
+
+header udp_t {
+    bit<16> src_port;
+    bit<16> dst_port;
+    bit<16> length;
+    bit<16> checksum;
+}
+
+struct headers_t {
+    ethernet_t ethernet;
+    packetdt_result_t result;
+    ipv4_t ipv4;
+    tcp_t tcp;
+    udp_t udp;
+}
+
+struct metadata_t {
+    bit<16> src_port;
+    bit<16> dst_port;
     bit<16> packet_length;
-    bit<8> class_id;
-    bit<32> counter_value;
-    packetdt_entry_t state;
-    flow_features_t features;
+    bit<1> psh;
+    bit<1> fin;
+    bit<11> prediction;
 }
 
 parser PacketDTParser(
-        packet_in packet,
-        out headers_t hdr,
-        inout metadata_t meta,
-        inout standard_metadata_t standard_metadata) {
+    packet_in packet,
+    out headers_t hdr,
+    inout metadata_t meta,
+    inout standard_metadata_t standard_metadata)
+{
     state start {
+        standard_metadata.drop = 0;
         packet.extract(hdr.ethernet);
         transition select(hdr.ethernet.ether_type) {
             ETHERTYPE_IPV4: parse_ipv4;
@@ -54,216 +112,63 @@ parser PacketDTParser(
     state parse_udp { packet.extract(hdr.udp); transition accept; }
 }
 
-control PacketDTMatchAction(
-        inout headers_t hdr,
-        inout metadata_t meta,
-        inout standard_metadata_t standard_metadata) {
-    Register<packetdt_entry_t, bit<15>>(FLOW_BANK_SIZE) flow_bank0;
-    Register<packetdt_entry_t, bit<15>>(FLOW_BANK_SIZE) flow_bank1;
+control PacketDTProcessing(
+    inout headers_t hdr,
+    inout metadata_t meta,
+    inout standard_metadata_t standard_metadata)
+{
+    // Request: src/dst IP, protocol, src/dst port, payload length, PSH, FIN.
+    // Result: class_id[10:3], state_valid[2], state_status[1:0].
+    UserExtern<bit<122>, bit<11>>(5) packetdt;
+    bit<122> request;
 
-    // Singleton control-plane-readable event counters. Per-flow resource
-    // accounting intentionally excludes these four global words.
-    Register<bit<32>, bit<1>>(1) packetdt_allocations;
-    Register<bit<32>, bit<1>>(1) packetdt_fingerprint_mismatches;
-    Register<bit<32>, bit<1>>(1) packetdt_collisions;
-    Register<bit<32>, bit<1>>(1) packetdt_fallbacks;
+    action classify_flow() {
+        request = hdr.ipv4.src_addr ++ hdr.ipv4.dst_addr ++
+            hdr.ipv4.protocol ++ meta.src_port ++ meta.dst_port ++
+            meta.packet_length ++ meta.psh ++ meta.fin;
+        packetdt.apply(request, meta.prediction);
 
-    action count_allocation() {
-        packetdt_allocations.read(1w0, meta.counter_value);
-        packetdt_allocations.write(1w0, meta.counter_value + 1);
-    }
-    action count_fingerprint_mismatch() {
-        packetdt_fingerprint_mismatches.read(1w0, meta.counter_value);
-        packetdt_fingerprint_mismatches.write(1w0, meta.counter_value + 1);
-    }
-    action count_collision_and_fallback() {
-        packetdt_collisions.read(1w0, meta.counter_value);
-        packetdt_collisions.write(1w0, meta.counter_value + 1);
-        packetdt_fallbacks.read(1w0, meta.counter_value);
-        packetdt_fallbacks.write(1w0, meta.counter_value + 1);
-    }
-
-    action set_class(bit<8> class_id) { meta.class_id = class_id; }
-
-    table classify {
-        key = {
-            meta.features.packet_length_max : range;
-            meta.features.psh_flag_count : range;
-            meta.features.total_fwd_length : range;
-            meta.features.fin_flag_count : range;
-            meta.features.fwd_packet_length_max : range;
-            meta.features.total_bwd_packets : range;
-        }
-        actions = { set_class; }
-        size = PACKETDT_RULE_COUNT;
-        default_action = set_class(CLASS_BENIGN);
-        const entries = {
-#include "../common/packetdt_entries.p4inc"
-        }
-    }
-
-    action canonicalize() {
-        if (hdr.ipv4.src_addr < hdr.ipv4.dst_addr ||
-            (hdr.ipv4.src_addr == hdr.ipv4.dst_addr &&
-             (hdr.tcp.isValid() && hdr.tcp.src_port <= hdr.tcp.dst_port ||
-              hdr.udp.isValid() && hdr.udp.src_port <= hdr.udp.dst_port))) {
-            meta.low_addr = hdr.ipv4.src_addr;
-            meta.high_addr = hdr.ipv4.dst_addr;
-            meta.packet_low_to_high = 1;
-            if (hdr.tcp.isValid()) {
-                meta.low_port = hdr.tcp.src_port;
-                meta.high_port = hdr.tcp.dst_port;
-            } else {
-                meta.low_port = hdr.udp.src_port;
-                meta.high_port = hdr.udp.dst_port;
-            }
-        } else {
-            meta.low_addr = hdr.ipv4.dst_addr;
-            meta.high_addr = hdr.ipv4.src_addr;
-            meta.packet_low_to_high = 0;
-            if (hdr.tcp.isValid()) {
-                meta.low_port = hdr.tcp.dst_port;
-                meta.high_port = hdr.tcp.src_port;
-            } else {
-                meta.low_port = hdr.udp.dst_port;
-                meta.high_port = hdr.udp.src_port;
-            }
-        }
-    }
-
-    action update_state() {
-        bit<16> incoming_region;
-        bit<17> total;
-
-#include "../common/packetdt_unpack_features.p4inc"
-
-#include "../common/packetdt_update_packet_max.p4inc"
-        if (incoming_region > meta.features.packet_length_max) {
-            meta.features.packet_length_max = incoming_region;
-        }
-        if (hdr.tcp.isValid() && hdr.tcp.psh == 1 &&
-            meta.features.psh_flag_count < CAP_PSH_FLAG_COUNT) {
-            meta.features.psh_flag_count = meta.features.psh_flag_count + 1;
-        }
-        if (hdr.tcp.isValid() && hdr.tcp.fin == 1 &&
-            meta.features.fin_flag_count < CAP_FIN_FLAG_COUNT) {
-            meta.features.fin_flag_count = meta.features.fin_flag_count + 1;
-        }
-        if (meta.forward == 1) {
-            total = (bit<17>) meta.features.total_fwd_length +
-                (bit<17>) meta.packet_length;
-            if (total > (bit<17>) CAP_TOTAL_FWD_LENGTH) {
-                meta.features.total_fwd_length = CAP_TOTAL_FWD_LENGTH;
-            } else {
-                meta.features.total_fwd_length = (bit<16>) total;
-            }
-            incoming_region = 0;
-#include "../common/packetdt_update_fwd_packet_max.p4inc"
-            if (incoming_region > meta.features.fwd_packet_length_max) {
-                meta.features.fwd_packet_length_max = incoming_region;
-            }
-        } else if (meta.features.total_bwd_packets < CAP_TOTAL_BWD_PACKETS) {
-            meta.features.total_bwd_packets = meta.features.total_bwd_packets + 1;
-        }
-
-#include "../common/packetdt_pack_features.p4inc"
-    }
-
-    action try_bank0() {
-        flow_bank0.read(meta.index0, meta.state);
-        if (meta.state[PACKETDT_VALID_BIT:PACKETDT_VALID_BIT] == 0) {
-            meta.state = 0;
-            meta.state[PACKETDT_FINGERPRINT_MSB:PACKETDT_FINGERPRINT_LSB] = meta.fingerprint;
-            meta.state[PACKETDT_DIRECTION_BIT:PACKETDT_DIRECTION_BIT] = meta.packet_low_to_high;
-            meta.state[PACKETDT_VALID_BIT:PACKETDT_VALID_BIT] = 1;
-            meta.forward = 1;
-            meta.state_valid = 1;
-            meta.state_status = PACKETDT_STATUS_ALLOCATED;
-            count_allocation();
-            update_state();
-            flow_bank0.write(meta.index0, meta.state);
-        } else if (meta.state[PACKETDT_FINGERPRINT_MSB:PACKETDT_FINGERPRINT_LSB] == meta.fingerprint) {
-            meta.forward = (bit<1>)(meta.state[PACKETDT_DIRECTION_BIT:PACKETDT_DIRECTION_BIT] == meta.packet_low_to_high);
-            meta.state_valid = 1;
-            meta.state_status = PACKETDT_STATUS_MATCH;
-            update_state();
-            flow_bank0.write(meta.index0, meta.state);
-        } else {
-            count_fingerprint_mismatch();
-        }
-    }
-
-    action try_bank1() {
-        flow_bank1.read(meta.index1, meta.state);
-        if (meta.state[PACKETDT_VALID_BIT:PACKETDT_VALID_BIT] == 0) {
-            meta.state = 0;
-            meta.state[PACKETDT_FINGERPRINT_MSB:PACKETDT_FINGERPRINT_LSB] = meta.fingerprint;
-            meta.state[PACKETDT_DIRECTION_BIT:PACKETDT_DIRECTION_BIT] = meta.packet_low_to_high;
-            meta.state[PACKETDT_VALID_BIT:PACKETDT_VALID_BIT] = 1;
-            meta.forward = 1;
-            meta.state_valid = 1;
-            meta.state_status = PACKETDT_STATUS_ALLOCATED;
-            count_allocation();
-            update_state();
-            flow_bank1.write(meta.index1, meta.state);
-        } else if (meta.state[PACKETDT_FINGERPRINT_MSB:PACKETDT_FINGERPRINT_LSB] == meta.fingerprint) {
-            meta.forward = (bit<1>)(meta.state[PACKETDT_DIRECTION_BIT:PACKETDT_DIRECTION_BIT] == meta.packet_low_to_high);
-            meta.state_valid = 1;
-            meta.state_status = PACKETDT_STATUS_MATCH;
-            update_state();
-            flow_bank1.write(meta.index1, meta.state);
-        } else {
-            meta.state_status = PACKETDT_STATUS_FALLBACK_COLLISION;
-            count_fingerprint_mismatch();
-            count_collision_and_fallback();
-        }
+        hdr.result.setValid();
+        hdr.result.original_ether_type = ETHERTYPE_IPV4;
+        hdr.result.class_id = meta.prediction[10:3];
+        hdr.result.state_valid = meta.prediction[2:2];
+        hdr.result.state_status = meta.prediction[1:0];
+        hdr.result.reserved = 0;
+        hdr.ethernet.ether_type = ETHERTYPE_PACKETDT;
     }
 
     apply {
-        meta.class_id = CLASS_BENIGN;
-        meta.state_valid = 0;
-        meta.state_status = PACKETDT_STATUS_NOT_PROCESSED;
+        meta.src_port = 0;
+        meta.dst_port = 0;
+        meta.packet_length = 0;
+        meta.psh = 0;
+        meta.fin = 0;
+        meta.prediction = 0;
 
-        if (hdr.ipv4.isValid() && (hdr.tcp.isValid() || hdr.udp.isValid())) {
-            if (hdr.tcp.isValid()) {
-                meta.packet_length = hdr.ipv4.total_len -
-                    ((bit<16>) hdr.ipv4.ihl << 2) -
-                    ((bit<16>) hdr.tcp.data_offset << 2);
-            } else {
-                meta.packet_length = hdr.udp.length - 8;
-            }
-            canonicalize();
-            meta.mix0 = meta.low_addr ^ (meta.high_addr << 7) ^
-                ((bit<32>) meta.low_port << 16) ^ (bit<32>) meta.high_port ^
-                (bit<32>) hdr.ipv4.protocol;
-            meta.mix1 = meta.high_addr ^ (meta.low_addr << 11) ^
-                ((bit<32>) meta.high_port << 16) ^ (bit<32>) meta.low_port ^
-                ((bit<32>) hdr.ipv4.protocol << 24);
-            meta.index0 = meta.mix0[14:0] ^ meta.mix0[29:15];
-            meta.index1 = meta.mix1[14:0] ^ meta.mix1[29:15];
-            meta.fingerprint = meta.mix0[31:16] ^ meta.mix1[15:0];
-
-            try_bank0();
-            if (meta.state_valid == 0) { try_bank1(); }
-            if (meta.state_valid == 1) {
-                classify.apply();
-            }
-            hdr.result.setValid();
-            hdr.result.original_ether_type = ETHERTYPE_IPV4;
-            hdr.result.class_id = meta.class_id;
-            hdr.result.state_valid = meta.state_valid;
-            hdr.result.state_status = meta.state_status;
-            hdr.result.reserved = 0;
-            hdr.ethernet.ether_type = ETHERTYPE_PACKETDT;
+        if (hdr.ipv4.isValid() && hdr.tcp.isValid()) {
+            meta.src_port = hdr.tcp.src_port;
+            meta.dst_port = hdr.tcp.dst_port;
+            meta.packet_length = hdr.ipv4.total_len -
+                ((bit<16>) hdr.ipv4.ihl << 2) -
+                ((bit<16>) hdr.tcp.data_offset << 2);
+            meta.psh = hdr.tcp.psh;
+            meta.fin = hdr.tcp.fin;
+            classify_flow();
+        } else if (hdr.ipv4.isValid() && hdr.udp.isValid()) {
+            meta.src_port = hdr.udp.src_port;
+            meta.dst_port = hdr.udp.dst_port;
+            meta.packet_length = hdr.udp.length - 8;
+            classify_flow();
         }
     }
 }
 
 control PacketDTDeparser(
-        packet_out packet,
-        in headers_t hdr,
-        inout metadata_t meta,
-        inout standard_metadata_t standard_metadata) {
+    packet_out packet,
+    in headers_t hdr,
+    inout metadata_t meta,
+    inout standard_metadata_t standard_metadata)
+{
     apply {
         packet.emit(hdr.ethernet);
         packet.emit(hdr.result);
@@ -273,8 +178,4 @@ control PacketDTDeparser(
     }
 }
 
-XilinxPipeline(
-    PacketDTParser(),
-    PacketDTMatchAction(),
-    PacketDTDeparser()
-) main;
+XilinxPipeline(PacketDTParser(), PacketDTProcessing(), PacketDTDeparser()) main;

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -48,9 +48,8 @@ class TargetConfig:
 
 @dataclass(frozen=True)
 class SpliDTConfig:
-    max_depth: int
-    features_per_partition: int
-    partition_sizes: tuple[int, ...]
+    hypermapper: dict[str, Any]
+    partition_counts: tuple[int, ...]
 
 
 @dataclass(frozen=True)
@@ -60,17 +59,22 @@ class BasicTreeConfig:
 
 
 @dataclass(frozen=True)
-class LLSYConfig(BasicTreeConfig):
+class LLSYConfig:
+    max_depth: int
     packet_index: int
 
 
 @dataclass(frozen=True)
 class NetBeaconConfig(BasicTreeConfig):
     phases: tuple[int, ...]
+    determination_thresholds: tuple[float, ...]
+    long_flow_cutoff: int
+    stateless_features: tuple[str, ...]
 
 
 @dataclass(frozen=True)
-class AdaFlowConfig(BasicTreeConfig):
+class AdaFlowConfig:
+    max_depth: int
     trigger_packet: int
     phase_delta: int
     num_dense_phases: int
@@ -78,12 +82,51 @@ class AdaFlowConfig(BasicTreeConfig):
 
 
 @dataclass(frozen=True)
+class LeoConfig(BasicTreeConfig):
+    max_leaves: int
+    subtree_nodes: int
+
+
+@dataclass(frozen=True)
 class PacketDTConfig(BasicTreeConfig):
     max_accuracy_loss: float = 0.001
-    search_candidates: int = 0
+    total_time_limit_seconds: float = 7200.0
     fingerprint_bits: int = 16
     direction_bits: int = 1
     valid_bits: int = 1
+    reference_depths: tuple[int, ...] = ()
+    min_samples_leaf_values: tuple[int, ...] = (1,)
+    max_leaf_nodes_values: tuple[int, ...] = (1024,)
+    class_weight_powers: tuple[float, ...] = (1.0,)
+    ccp_alpha_values: tuple[float, ...] = (0.0,)
+    class_costs: dict[str, float] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        for name in ('reference_depths', 'min_samples_leaf_values', 'max_leaf_nodes_values'):
+            values = getattr(self, name)
+            if (not isinstance(values, tuple) or (name != 'reference_depths' and not values)
+                    or any(isinstance(v, bool) or not isinstance(v, int) or v < 1 for v in values)
+                    or len(set(values)) != len(values)):
+                raise ValueError(f'packetdt.{name} must contain unique positive integers')
+        if any(depth > self.max_depth for depth in self.reference_depths):
+            raise ValueError('packetdt.reference_depths must not exceed max_depth')
+        if any(limit < 2 for limit in self.max_leaf_nodes_values):
+            raise ValueError('packetdt.max_leaf_nodes_values must be at least two')
+        for name in ('class_weight_powers', 'ccp_alpha_values'):
+            values = getattr(self, name)
+            if (not isinstance(values, tuple) or not values
+                    or any(isinstance(v, bool) or not isinstance(v, (int, float))
+                           or not math.isfinite(v) or v < 0 for v in values)
+                    or len(set(values)) != len(values)):
+                raise ValueError(f'packetdt.{name} must contain unique finite non-negative numbers')
+        if any(power > 1 for power in self.class_weight_powers):
+            raise ValueError('packetdt.class_weight_powers must be between zero and one')
+        if (not isinstance(self.class_costs, dict)
+                or any(not isinstance(label, str) or not label
+                       or isinstance(cost, bool) or not isinstance(cost, (int, float))
+                       or not math.isfinite(cost) or cost <= 0
+                       for label, cost in self.class_costs.items())):
+            raise ValueError('packetdt.class_costs must map class names to finite positive costs')
 
 
 @dataclass(frozen=True)
@@ -102,7 +145,7 @@ class ExperimentConfig:
     llsy: LLSYConfig
     netbeacon: NetBeaconConfig
     adaflow: AdaFlowConfig
-    leo: BasicTreeConfig
+    leo: LeoConfig
     packetdt: PacketDTConfig
 
 
@@ -190,6 +233,17 @@ def _basic(raw: dict[str, Any], section: str) -> BasicTreeConfig:
     )
 
 
+def _leo_config(raw: dict[str, Any]) -> LeoConfig:
+    basic = _basic(raw, "leo")
+    max_leaves = _positive_int(raw.get("max_leaves", min(1 << basic.max_depth, 1024)), "leo.max_leaves")
+    if max_leaves < 2 or max_leaves > 1 << basic.max_depth:
+        raise ValueError("leo.max_leaves must be between 2 and 2**leo.max_depth")
+    subtree_nodes = _positive_int(raw.get("subtree_nodes", 3), "leo.subtree_nodes")
+    if subtree_nodes not in (1, 3):
+        raise ValueError("leo.subtree_nodes must be 1 or 3")
+    return LeoConfig(basic.max_depth, basic.max_features, max_leaves, subtree_nodes)
+
+
 def load_experiment_config(path: str) -> ExperimentConfig:
     config_path = Path(path)
     raw = _read_yaml(config_path)
@@ -197,6 +251,8 @@ def load_experiment_config(path: str) -> ExperimentConfig:
         if section not in raw:
             raise ValueError(f"config missing required section: {section}")
 
+    if "shared_features_file" in raw["dataset"]:
+        raise ValueError("shared feature manifests are no longer supported; use architecture-specific training")
     dataset = _dataset_config(raw["dataset"])
     experiment = raw["experiment"] or {}
     seed = _positive_int(experiment.get("seed"), "experiment.seed")
@@ -214,30 +270,63 @@ def load_experiment_config(path: str) -> ExperimentConfig:
         raise ValueError("scaling.requested_flows must be unique and strictly increasing")
 
     splidt_raw = raw["splidt"] or {}
-    partition_sizes = _positive_int_tuple(splidt_raw.get("partition_sizes"), "splidt.partition_sizes")
-    splidt = SpliDTConfig(
-        max_depth=_positive_int(splidt_raw.get("max_depth"), "splidt.max_depth"),
-        features_per_partition=_positive_int(splidt_raw.get("features_per_partition"), "splidt.features_per_partition"),
-        partition_sizes=partition_sizes,
-    )
-    if sum(splidt.partition_sizes) != splidt.max_depth:
-        raise ValueError("sum(splidt.partition_sizes) must equal splidt.max_depth")
+    if not isinstance(splidt_raw, dict) or set(splidt_raw) != {"hypermapper", "partition_counts"}:
+        raise ValueError("splidt must contain partition_counts and hypermapper.scenario settings inline")
+    partition_counts = _positive_int_tuple(splidt_raw["partition_counts"], "splidt.partition_counts")
+    if (not partition_counts or tuple(sorted(set(partition_counts))) != partition_counts
+            or any(isinstance(n, bool) or not 2 <= n <= 7 for n in partition_counts)):
+        raise ValueError("splidt.partition_counts must be unique increasing counts between 2 and 7")
+    hypermapper = splidt_raw["hypermapper"]
+    if not isinstance(hypermapper, dict) or set(hypermapper) != {"scenario"}:
+        raise ValueError("splidt.hypermapper must contain scenario")
+    scenario = hypermapper["scenario"]
+    if not isinstance(scenario, dict):
+        raise ValueError("splidt.hypermapper.scenario must be a mapping")
+    for name in ("optimization_iterations", "evaluations_per_optimization_iteration"):
+        value = scenario.get(name)
+        if isinstance(value, bool):
+            raise ValueError(f"splidt.hypermapper.scenario.{name} must be a positive integer")
+        _positive_int(value, f"splidt.hypermapper.scenario.{name}")
+    doe = scenario.get("design_of_experiment")
+    if not isinstance(doe, dict):
+        raise ValueError("splidt.hypermapper.scenario.design_of_experiment must be a mapping")
+    samples = doe.get("number_of_samples")
+    if isinstance(samples, bool):
+        raise ValueError("SpliDT initial number_of_samples must be a positive integer")
+    _positive_int(samples, "splidt.hypermapper.scenario.design_of_experiment.number_of_samples")
+    splidt = SpliDTConfig(hypermapper=hypermapper, partition_counts=partition_counts)
 
     llsy_raw = raw["llsy"] or {}
     llsy = LLSYConfig(
         max_depth=_positive_int(llsy_raw.get("max_depth"), "llsy.max_depth"),
-        max_features=_positive_int(llsy_raw.get("max_features"), "llsy.max_features"),
-        packet_index=int(llsy_raw.get("packet_index", 0)),
+        packet_index=_positive_int(llsy_raw.get("packet_index"), "llsy.packet_index"),
     )
 
     netbeacon_raw = raw["netbeacon"] or {}
     phases = _positive_int_tuple(netbeacon_raw.get("phases"), "netbeacon.phases")
     if any(phase & (phase - 1) for phase in phases):
         raise ValueError("netbeacon.phases must contain powers of two")
+    if tuple(sorted(set(phases))) != phases:
+        raise ValueError("netbeacon.phases must be unique and strictly increasing")
+    thresholds_raw = netbeacon_raw.get("determination_thresholds", [0.8] * len(phases))
+    if not isinstance(thresholds_raw, (list, tuple)) or len(thresholds_raw) != len(phases):
+        raise ValueError("netbeacon.determination_thresholds must match netbeacon.phases")
+    thresholds = tuple(float(value) for value in thresholds_raw)
+    if any(not math.isfinite(value) or not 0 < value <= 1 for value in thresholds):
+        raise ValueError("netbeacon.determination_thresholds must be in (0, 1]")
+    stateless_raw = netbeacon_raw.get("stateless_features", ["Dst Port"])
+    if not isinstance(stateless_raw, (list, tuple)) or not stateless_raw or any(not isinstance(value, str) or not value for value in stateless_raw):
+        raise ValueError("netbeacon.stateless_features must be a nonempty list of names")
+    stateless_features = tuple(stateless_raw)
+    if len(set(stateless_features)) != len(stateless_features):
+        raise ValueError("netbeacon.stateless_features must be unique")
     netbeacon = NetBeaconConfig(
         max_depth=_positive_int(netbeacon_raw.get("max_depth"), "netbeacon.max_depth"),
         max_features=_positive_int(netbeacon_raw.get("max_features"), "netbeacon.max_features"),
         phases=phases,
+        determination_thresholds=thresholds,
+        long_flow_cutoff=_positive_int(netbeacon_raw.get("long_flow_cutoff", max(phases)), "netbeacon.long_flow_cutoff"),
+        stateless_features=stateless_features,
     )
 
     adaflow_raw = raw["adaflow"] or {}
@@ -246,7 +335,6 @@ def load_experiment_config(path: str) -> ExperimentConfig:
         raise ValueError("adaflow.determination_threshold must be in (0, 1]")
     adaflow = AdaFlowConfig(
         max_depth=_positive_int(adaflow_raw.get("max_depth"), "adaflow.max_depth"),
-        max_features=_positive_int(adaflow_raw.get("max_features"), "adaflow.max_features"),
         trigger_packet=_positive_int(adaflow_raw.get("trigger_packet"), "adaflow.trigger_packet"),
         phase_delta=_positive_int(adaflow_raw.get("phase_delta"), "adaflow.phase_delta"),
         num_dense_phases=_positive_int(adaflow_raw.get("num_dense_phases"), "adaflow.num_dense_phases"),
@@ -266,10 +354,18 @@ def load_experiment_config(path: str) -> ExperimentConfig:
         options[name] = float(value)
     if options["max_accuracy_loss"] > 1:
         raise ValueError("packetdt.max_accuracy_loss must be in [0, 1]")
-    search_candidates = packetdt_raw.get("search_candidates", 0)
-    if isinstance(search_candidates, bool) or not isinstance(search_candidates, int) or search_candidates < 0:
-        raise ValueError("packetdt.search_candidates must be a non-negative integer")
-    options["search_candidates"] = search_candidates
+    limit = packetdt_raw.get("total_time_limit_seconds", 7200.0)
+    if (isinstance(limit, bool) or not isinstance(limit, (int, float))
+            or not math.isfinite(limit) or limit <= 0):
+        raise ValueError("packetdt.total_time_limit_seconds must be finite and positive")
+    options["total_time_limit_seconds"] = float(limit)
+    for name in ('reference_depths', 'min_samples_leaf_values', 'max_leaf_nodes_values',
+                 'class_weight_powers', 'ccp_alpha_values'):
+        values = packetdt_raw.get(name, PacketDTConfig.__dataclass_fields__[name].default)
+        if not isinstance(values, (list, tuple)):
+            raise ValueError(f'packetdt.{name} must be a list')
+        options[name] = tuple(values)
+    options['class_costs'] = packetdt_raw.get('class_costs', {})
     for name, width in (("fingerprint_bits", 16), ("direction_bits", 1), ("valid_bits", 1)):
         if packetdt_raw.get(name, width) != width:
             raise ValueError(f"packetdt.{name} must be {width} for the P4 targets")
@@ -289,6 +385,6 @@ def load_experiment_config(path: str) -> ExperimentConfig:
         llsy=llsy,
         netbeacon=netbeacon,
         adaflow=adaflow,
-        leo=_basic(raw["leo"] or {}, "leo"),
+        leo=_leo_config(raw["leo"] or {}),
         packetdt=packetdt,
     )

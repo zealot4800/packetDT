@@ -25,7 +25,7 @@ case "${PACKETDT_TOFINO_TARGET:-tofino}" in
         ;;
 esac
 BUILD_DIR="${PACKETDT_TOFINO_BUILD_DIR:-$ROOT_DIR/p4/build/$TARGET}"
-MODEL="${PACKETDT_MODEL:-$ROOT_DIR/results/CIC-IDS-2017/packetdt/model.pkl}"
+MODEL="${PACKETDT_MODEL:-$ROOT_DIR/results/CIC-IDS-2018/packetdt/model_p4.pkl}"
 PORTS="${PACKETDT_PORTS:-$DEFAULT_PORTS}"
 
 # Resolve caller-supplied relative paths before make changes directories.

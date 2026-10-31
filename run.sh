@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT_DIR"
-export PYTHONPATH="$ROOT_DIR/src${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH="$ROOT_DIR${PYTHONPATH:+:$PYTHONPATH}"
 
 if [[ -n "${PYTHON:-}" ]]; then
   PYTHON_BIN="$PYTHON"
@@ -17,7 +17,7 @@ fi
 COMMAND="${1:-}"
 
 if [[ -z "$COMMAND" ]]; then
-  "$PYTHON_BIN" -m packetdt.main --help
+  "$PYTHON_BIN" -m src.main --help
   exit 0
 fi
 
@@ -30,8 +30,8 @@ if [[ "$COMMAND" == "all-flows" ]]; then
 
   RUN_STATUS=0
   for CONFIG_PATH in "${DATASET_CONFIGS[@]}"; do
-    echo "Running all models and flow counts with ${CONFIG_PATH#"$ROOT_DIR"/}"
-    if ! "$PYTHON_BIN" -m packetdt.main degradation --config "$CONFIG_PATH"; then
+    echo "Running degradation/evaluation with ${CONFIG_PATH#"$ROOT_DIR"/}"
+    if ! "$PYTHON_BIN" -m src.main degradation --config "$CONFIG_PATH"; then
       echo "Flow-count run failed for ${CONFIG_PATH#"$ROOT_DIR"/}" >&2
       RUN_STATUS=1
     fi
@@ -39,5 +39,5 @@ if [[ "$COMMAND" == "all-flows" ]]; then
   exit "$RUN_STATUS"
 else
   CONFIG="${2:-configs/datasets/cic_ids_2017.yaml}"
-  "$PYTHON_BIN" -m packetdt.main "$COMMAND" --config "$CONFIG"
+  "$PYTHON_BIN" -m src.main "$COMMAND" --config "$CONFIG" "${@:3}"
 fi
