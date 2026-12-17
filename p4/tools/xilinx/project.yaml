@@ -1,0 +1,10 @@
+name: packetdt_cic_ids_2018_u55c
+board: alveo_u55c
+tool_version: "2024.2"
+build:
+  jobs: 4
+  synthesis_strategy: Vivado Synthesis Defaults
+  implementation_strategy: Vivado Implementation Defaults
+  generate_bitstream: true
+programming:
+  method: vivado_hw_manager

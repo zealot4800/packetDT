@@ -6,8 +6,12 @@
 #include "../common/packetdt_entry_type.p4inc"
 
 const bit<32> FLOW_BANK_SIZE = 32w32768;
+const bit<32> CLASS_COUNTER_SIZE = 32w256;
 
 struct metadata_t {
+    bit<1> routed;
+    bit<1> classified;
+    bit<1> flooded;
     bit<32> low_addr;
     bit<32> high_addr;
     bit<16> low_port;
@@ -33,6 +37,16 @@ parser PacketDTParser(
     state start {
         packet.extract(hdr.ethernet);
         transition select(hdr.ethernet.ether_type) {
+            ETHERTYPE_IPV4: parse_ipv4;
+            ETHERTYPE_PACKETDT: parse_result;
+            default: accept;
+        }
+    }
+
+    // A result shim added by an upstream PacketDT switch.
+    state parse_result {
+        packet.extract(hdr.result);
+        transition select(hdr.result.original_ether_type) {
             ETHERTYPE_IPV4: parse_ipv4;
             default: accept;
         }
@@ -61,7 +75,15 @@ parser PacketDTParser(
 control PacketDTVerifyChecksum(
         inout headers_t hdr,
         inout metadata_t meta) {
-    apply { }
+    apply {
+        verify_checksum(
+            hdr.ipv4.isValid() && hdr.ipv4.ihl == 5,
+            { hdr.ipv4.version, hdr.ipv4.ihl, hdr.ipv4.diffserv, hdr.ipv4.total_len,
+              hdr.ipv4.identification, hdr.ipv4.flags, hdr.ipv4.fragment_offset,
+              hdr.ipv4.ttl, hdr.ipv4.protocol, hdr.ipv4.src_addr, hdr.ipv4.dst_addr },
+            hdr.ipv4.hdr_checksum,
+            HashAlgorithm.csum16);
+    }
 }
 
 control PacketDTIngress(
@@ -74,6 +96,83 @@ control PacketDTIngress(
     counter(1, CounterType.packets) packetdt_fingerprint_mismatches;
     counter(1, CounterType.packets) packetdt_collisions;
     counter(1, CounterType.packets) packetdt_fallbacks;
+    counter(CLASS_COUNTER_SIZE, CounterType.packets_and_bytes) class_packets;
+
+    action drop() {
+        mark_to_drop(standard_metadata);
+    }
+
+    // Frames addressed to one of the switch's router MACs are routed;
+    // all others are bridged.
+    action set_routed() {
+        meta.routed = 1;
+    }
+
+    table rmac {
+        key = { hdr.ethernet.dst_addr : exact; }
+        actions = { set_routed; NoAction; }
+        size = 64;
+        default_action = NoAction();
+    }
+
+    action ipv4_forward(bit<48> src_mac, bit<48> next_hop_mac, bit<9> port) {
+        standard_metadata.egress_spec = port;
+        hdr.ethernet.src_addr = src_mac;
+        hdr.ethernet.dst_addr = next_hop_mac;
+        hdr.ipv4.ttl = hdr.ipv4.ttl - 1;
+    }
+
+    table ipv4_lpm {
+        key = { hdr.ipv4.dst_addr : lpm; }
+        actions = { ipv4_forward; drop; }
+        size = 1024;
+        default_action = drop();
+    }
+
+    action l2_forward(bit<9> port) {
+        standard_metadata.egress_spec = port;
+    }
+
+    // Replicates to a multicast group; egress removes the copy to the ingress port.
+    action flood(bit<16> group) {
+        standard_metadata.mcast_grp = group;
+        meta.flooded = 1;
+    }
+
+    table l2_dmac {
+        key = { hdr.ethernet.dst_addr : exact; }
+        actions = { l2_forward; flood; drop; }
+        size = 1024;
+        default_action = drop();
+    }
+
+    // The classification decides only whether the packet leaves untagged,
+    // with the PacketDT result shim, or not at all.
+    action forward_untagged() { }
+
+    action forward_tagged() {
+        hdr.result.setValid();
+        hdr.result.original_ether_type = hdr.ethernet.ether_type;
+        hdr.result.class_id = meta.class_id;
+        hdr.result.state_valid = meta.state_valid;
+        hdr.result.state_status = meta.state_status;
+        hdr.result.reserved = 0;
+        hdr.ethernet.ether_type = ETHERTYPE_PACKETDT;
+    }
+
+    action drop_class() {
+        mark_to_drop(standard_metadata);
+    }
+
+    table class_policy {
+        key = {
+            meta.class_id : exact;
+            meta.state_valid : exact;
+        }
+        actions = { forward_untagged; forward_tagged; drop_class; }
+        size = 512;
+        default_action = forward_untagged();
+    }
 
     action set_class(bit<8> class_id) {
         meta.class_id = class_id;
@@ -227,12 +326,37 @@ control PacketDTIngress(
     }
 
     apply {
-        standard_metadata.egress_spec = standard_metadata.ingress_port;
+        meta.routed = 0;
+        meta.classified = 0;
+        meta.flooded = 0;
         meta.class_id = CLASS_BENIGN;
         meta.state_valid = 0;
         meta.state_status = PACKETDT_STATUS_NOT_PROCESSED;
 
+        // An upstream result shim is removed; class_policy may add a new one.
+        if (hdr.result.isValid()) {
+            hdr.ethernet.ether_type = hdr.result.original_ether_type;
+            hdr.result.setInvalid();
+        }
+
+        // Forwarding: route IPv4 frames sent to a router MAC, bridge the rest.
+        // Routed packets need a valid checksum and a TTL above one. Options
+        // (IHL above 5) have no slow path here, so such routed packets drop.
+        rmac.apply();
+        if (meta.routed == 1 && hdr.ipv4.isValid()) {
+            if (standard_metadata.checksum_error == 1 || hdr.ipv4.ihl != 5 ||
+                hdr.ipv4.ttl <= 1) {
+                drop();
+            } else {
+                ipv4_lpm.apply();
+            }
+        } else {
+            meta.routed = 0;
+            l2_dmac.apply();
+        }
+
         if (hdr.ipv4.isValid() && (hdr.tcp.isValid() || hdr.udp.isValid())) {
+            meta.classified = 1;
             canonicalize();
             hash(meta.index0, HashAlgorithm.crc16, 32w0,
                  { meta.low_addr, meta.high_addr, hdr.ipv4.protocol,
@@ -251,14 +375,11 @@ control PacketDTIngress(
             if (meta.state_valid == 1) {
                 classify.apply();
             }
+        }
 
-            hdr.result.setValid();
-            hdr.result.original_ether_type = ETHERTYPE_IPV4;
-            hdr.result.class_id = meta.class_id;
-            hdr.result.state_valid = meta.state_valid;
-            hdr.result.state_status = meta.state_status;
-            hdr.result.reserved = 0;
-            hdr.ethernet.ether_type = ETHERTYPE_PACKETDT;
+        if (meta.classified == 1) {
+            class_packets.count((bit<32>) meta.class_id);
+            class_policy.apply();
         }
     }
 }
@@ -267,13 +388,27 @@ control PacketDTEgress(
         inout headers_t hdr,
         inout metadata_t meta,
         inout standard_metadata_t standard_metadata) {
-    apply { }
+    apply {
+        // A flooded frame is never sent back out of the port it arrived on.
+        if (meta.flooded == 1 &&
+            standard_metadata.egress_port == standard_metadata.ingress_port) {
+            mark_to_drop(standard_metadata);
+        }
+    }
 }
 
 control PacketDTComputeChecksum(
         inout headers_t hdr,
         inout metadata_t meta) {
-    apply { }
+    apply {
+        update_checksum(
+            hdr.ipv4.isValid() && hdr.ipv4.ihl == 5 && meta.routed == 1,
+            { hdr.ipv4.version, hdr.ipv4.ihl, hdr.ipv4.diffserv, hdr.ipv4.total_len,
+              hdr.ipv4.identification, hdr.ipv4.flags, hdr.ipv4.fragment_offset,
+              hdr.ipv4.ttl, hdr.ipv4.protocol, hdr.ipv4.src_addr, hdr.ipv4.dst_addr },
+            hdr.ipv4.hdr_checksum,
+            HashAlgorithm.csum16);
+    }
 }
 
 control PacketDTDeparser(packet_out packet, in headers_t hdr) {

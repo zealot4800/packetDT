@@ -47,10 +47,75 @@ BMv2 JSON is written to `p4/build/bmv2/packetdt.json`; Tofino compilation
 uses `p4/build/tofino/`. Set `MODEL=/absolute/path/to/model_p4.pkl` to select
 another compatible model. For Tofino 2 use the `tofino2` make target.
 
-The P4 programs report `MATCH`, `ALLOCATED`, or `FALLBACK_COLLISION`.
-`state_valid` remains clear for fallback results. Allocation, fingerprint
-mismatch, collision, and fallback counters are available through each target's
-control plane.
+The P4 programs report `MATCH`, `ALLOCATED`, or `FALLBACK_COLLISION` in the
+result shim of tagged packets (see below). `state_valid` remains clear for
+fallback results. Allocation, fingerprint mismatch, collision, and fallback
+counters, and packet and byte counts per class (`class_packets`), are
+available through each target's control plane.
+
+## Forwarding
+
+The three programs forward packets the same way; only the control-plane
+tables decide where they go. Every table starts empty, so the switch drops all
+traffic until routes or MAC entries are installed.
+
+1. **Router MAC.** `rmac` (exact on the destination MAC, action `set_routed`)
+   lists the switch's own MAC addresses.
+2. **IPv4 routing.** An IPv4 frame sent to a router MAC is looked up in
+   `ipv4_lpm` (LPM on the destination address).
+   `ipv4_forward(src_mac, next_hop_mac, port)` rewrites both MAC addresses,
+   decrements the TTL, recomputes the header checksum, and sends the packet
+   to `port`. The packet is dropped when no route matches, when the TTL is 1
+   or less, when the header checksum is wrong, or when the header carries
+   options (no slow path exists for them).
+3. **Bridging.** Every other frame is looked up in `l2_dmac` (exact on the
+   destination MAC): `l2_forward(port)`, or on BMv2 and Tofino
+   `flood(group)`, which replicates to a multicast group configured in the
+   target's packet replication engine. A flooded copy is never sent back out
+   of its ingress port. Unknown destinations are dropped.
+4. **Class policy.** After classification, `class_policy` (exact on the
+   class ID and `state_valid`) selects `forward_untagged` (the default),
+   `forward_tagged`, or `drop_class`. Packets leave without the result shim
+   unless `forward_tagged` is selected, so ordinary hosts receive unchanged
+   frames. A tagged packet carries the shim (EtherType `0x88b5`) between
+   Ethernet and IPv4. A switch removes a shim it receives and adds a new one
+   only by its own policy.
+
+Target-specific details:
+
+- **BMv2** (`p4/bmv2/packetdt.p4`): all tables are in `PacketDTIngress`.
+  The ports are BMv2 port numbers; `flood` uses `mc_mgrp_create`
+  multicast groups.
+- **Tofino** (`p4/tofino/packetdt.p4`): `rmac`, `ipv4_lpm` and `l2_dmac`
+  are in `SwitchIngress`. On Tofino 1 the classification table fills the last
+  ingress stage, so the class result is bridged to egress, where
+  `SwitchEgress.class_policy` and `SwitchEgress.class_packets` act on it.
+  Ports are device ports (`PortId_t`), and `flood` uses PRE multicast groups.
+  In the model simulation only device port 0 (Tofino 1) or 8 (Tofino 2)
+  exists, so routes and MAC entries point there.
+- **Xilinx** (`p4/xilinx/packetdt.p4`): Vitis Networking P4 has no egress
+  port, so the chosen port is written to the user metadata field
+  `egress_port` and drops set `standard_metadata.drop`. The shell that
+  carries the packet streams must send each packet to `egress_port`; the
+  current `project-only` topology passes one stream through and does not yet
+  read the metadata. A single pipeline cannot replicate packets, so there is
+  no `flood`; broadcast MACs need an `l2_dmac` entry. `ipv4_lpm` holds up to
+  32 distinct prefix lengths (`num_masks`).
+
+For example, on BMv2 (`simple_switch_CLI`), with router MAC
+`00:00:00:00:01:00`, a host network 10.0.2.0/24 behind port 2, and tagging
+for class 3:
+
+```text
+table_add PacketDTIngress.rmac set_routed 00:00:00:00:01:00 =>
+table_add PacketDTIngress.ipv4_lpm ipv4_forward 10.0.2.0/24 => 00:00:00:00:01:00 00:00:00:00:02:02 2
+table_add PacketDTIngress.l2_dmac l2_forward 00:00:00:00:02:02 => 2
+mc_mgrp_create 1
+mc_node_create 0 1 2 3
+mc_node_associate 1 0
+table_add PacketDTIngress.l2_dmac flood ff:ff:ff:ff:ff:ff => 1
+table_add PacketDTIngress.class_policy forward_tagged 3 1 =>
+```
 
 ## Tofino model simulation
 
@@ -91,7 +156,5 @@ launchers prompt for sudo:
 Useful overrides are `PACKETDT_MODEL`, `PACKETDT_PORTS`,
 `PACKETDT_TOFINO_TARGET`, and `PACKETDT_TOFINO_BUILD_DIR`.
 The build directory override applies to both compilation and simulation.
-Historical compiler resource results for the CIC-IDS-2017 model are in
-[`p4/tofino/RESOURCE_REPORT.md`](tofino/RESOURCE_REPORT.md). To regenerate
-machine-readable resource logs for either target, pass `BF_P4C_FLAGS=-g` to
-the corresponding `make -C p4` target.
+To write machine-readable resource logs for either target, pass
+`BF_P4C_FLAGS=-g` to the corresponding `make -C p4` target.

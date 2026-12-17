@@ -9,10 +9,42 @@
 
 const bit<32> FLOW_BANK_SIZE = 32w32768;
 const bit<32> FLOW_STATE_SIZE = 32w65536;
+const bit<32> CLASS_COUNTER_SIZE = 32w256;
+
+// Carries the classification to egress. Tofino 1 places classify in the last
+// ingress stage, so the class policy runs in egress.
+header packetdt_bridge_t {
+    bit<8> class_id;
+    bit<1> classified;
+    bit<1> state_valid;
+    bit<2> state_status;
+    bit<1> flooded;
+    bit<3> reserved0;
+    bit<7> reserved1;
+    PortId_t ingress_port;
+}
+
+struct ingress_headers_t {
+    packetdt_bridge_t bridge;
+    ethernet_t ethernet;
+    packetdt_result_t result;
+    ipv4_t ipv4;
+    tcp_t tcp;
+    udp_t udp;
+}
+
+struct egress_headers_t {
+    packetdt_bridge_t bridge;
+    ethernet_t ethernet;
+    packetdt_result_t result;
+}
 
 @pa_container_size("ingress", "ig_md.owner_word", 32)
 @pa_container_size("ingress", "ig_md.owner_candidate", 32)
 struct metadata_t {
+    bool ipv4_checksum_err;
+    bool update_ipv4_checksum;
+    bit<1> routed;
     bit<32> low_addr;
     bit<32> high_addr;
     bit<16> low_port;
@@ -39,14 +71,15 @@ struct metadata_t {
     tofino_flow_features_t features;
 }
 
-struct empty_headers_t { }
-struct empty_metadata_t { }
+struct egress_metadata_t { }
 
 parser SwitchIngressParser(
         packet_in pkt,
-        out headers_t hdr,
+        out ingress_headers_t hdr,
         out metadata_t ig_md,
         out ingress_intrinsic_metadata_t ig_intr_md) {
+    Checksum() ipv4_checksum;
+
     state start {
         pkt.extract(ig_intr_md);
         transition select(ig_intr_md.resubmit_flag) {
@@ -62,11 +95,22 @@ parser SwitchIngressParser(
         pkt.extract(hdr.ethernet);
         transition select(hdr.ethernet.ether_type) {
             ETHERTYPE_IPV4: parse_ipv4;
+            ETHERTYPE_PACKETDT: parse_result;
+            default: accept;
+        }
+    }
+    // A result shim added by an upstream PacketDT switch.
+    state parse_result {
+        pkt.extract(hdr.result);
+        transition select(hdr.result.original_ether_type) {
+            ETHERTYPE_IPV4: parse_ipv4;
             default: accept;
         }
     }
     state parse_ipv4 {
         pkt.extract(hdr.ipv4);
+        ipv4_checksum.add(hdr.ipv4);
+        ig_md.ipv4_checksum_err = ipv4_checksum.verify();
         transition select(hdr.ipv4.ihl, hdr.ipv4.fragment_offset, hdr.ipv4.protocol) {
             (4w5, 13w0, IP_PROTOCOL_TCP): parse_tcp;
             (4w5, 13w0, IP_PROTOCOL_UDP): parse_udp;
@@ -78,7 +122,7 @@ parser SwitchIngressParser(
 }
 
 control SwitchIngress(
-        inout headers_t hdr,
+        inout ingress_headers_t hdr,
         inout metadata_t meta,
         in ingress_intrinsic_metadata_t ig_intr_md,
         in ingress_intrinsic_metadata_from_parser_t ig_prsr_md,
@@ -229,6 +273,49 @@ control SwitchIngress(
     };
 
     action set_class(bit<8> class_id) { meta.class_id = class_id; }
+
+    action drop() { ig_dprsr_md.drop_ctl = 1; }
+
+    // Frames addressed to one of the switch's router MACs are routed;
+    // all others are bridged.
+    action set_routed() { meta.routed = 1; }
+
+    table rmac {
+        key = { hdr.ethernet.dst_addr : exact; }
+        actions = { set_routed; NoAction; }
+        size = 64;
+        default_action = NoAction();
+    }
+
+    action ipv4_forward(bit<48> src_mac, bit<48> next_hop_mac, PortId_t port) {
+        ig_tm_md.ucast_egress_port = port;
+        hdr.ethernet.src_addr = src_mac;
+        hdr.ethernet.dst_addr = next_hop_mac;
+        hdr.ipv4.ttl = hdr.ipv4.ttl - 1;
+        meta.update_ipv4_checksum = true;
+    }
+
+    table ipv4_lpm {
+        key = { hdr.ipv4.dst_addr : lpm; }
+        actions = { ipv4_forward; drop; }
+        size = 1024;
+        default_action = drop();
+    }
+
+    action l2_forward(PortId_t port) { ig_tm_md.ucast_egress_port = port; }
+
+    // Replicates to a multicast group; egress removes the copy to the ingress port.
+    action flood(MulticastGroupId_t group) {
+        ig_tm_md.mcast_grp_a = group;
+        hdr.bridge.flooded = 1;
+    }
+
+    table l2_dmac {
+        key = { hdr.ethernet.dst_addr : exact; }
+        actions = { l2_forward; flood; drop; }
+        size = 1024;
+        default_action = drop();
+    }
 
 
     action tcp_payload_40() { meta.packet_length = hdr.ipv4.total_len - 40; }
@@ -381,11 +468,41 @@ control SwitchIngress(
     }
 
     apply {
-        ig_tm_md.ucast_egress_port = ig_intr_md.ingress_port;
         meta.class_id = CLASS_BENIGN;
         meta.state_valid = 0;
         meta.mismatch_increment = 0;
         meta.state_status = PACKETDT_STATUS_NOT_PROCESSED;
+
+        hdr.bridge.setValid();
+        hdr.bridge.class_id = CLASS_BENIGN;
+        hdr.bridge.classified = 0;
+        hdr.bridge.state_valid = 0;
+        hdr.bridge.state_status = PACKETDT_STATUS_NOT_PROCESSED;
+        hdr.bridge.flooded = 0;
+        hdr.bridge.reserved0 = 0;
+        hdr.bridge.reserved1 = 0;
+        hdr.bridge.ingress_port = ig_intr_md.ingress_port;
+
+        // An upstream result shim is removed; the egress class policy may add
+        // a new one.
+        if (hdr.result.isValid()) {
+            hdr.ethernet.ether_type = hdr.result.original_ether_type;
+            hdr.result.setInvalid();
+        }
+
+        // Forwarding: route IPv4 frames sent to a router MAC, bridge the rest.
+        // Routed packets need a valid checksum and a TTL above one. Options
+        // (IHL above 5) have no slow path here, so such routed packets drop.
+        rmac.apply();
+        if (meta.routed == 1 && hdr.ipv4.isValid()) {
+            if (meta.ipv4_checksum_err || hdr.ipv4.ihl != 5 || hdr.ipv4.ttl <= 1) {
+                drop();
+            } else {
+                ipv4_lpm.apply();
+            }
+        } else {
+            l2_dmac.apply();
+        }
 
         if (hdr.ipv4.isValid() && (hdr.tcp.isValid() || hdr.udp.isValid())) {
             meta.packet_psh = 0;
@@ -478,23 +595,29 @@ control SwitchIngress(
                 classify.apply();
             }
 
-            hdr.result.setValid();
-            hdr.result.original_ether_type = ETHERTYPE_IPV4;
-            hdr.result.class_id = meta.class_id;
-            hdr.result.state_valid = meta.state_valid;
-            hdr.result.state_status = meta.state_status;
-            hdr.result.reserved = 0;
-            hdr.ethernet.ether_type = ETHERTYPE_PACKETDT;
+            hdr.bridge.classified = 1;
+            hdr.bridge.class_id = meta.class_id;
+            hdr.bridge.state_valid = meta.state_valid;
+            hdr.bridge.state_status = meta.state_status;
         }
     }
 }
 
 control SwitchIngressDeparser(
         packet_out packet,
-        inout headers_t hdr,
+        inout ingress_headers_t hdr,
         in metadata_t meta,
         in ingress_intrinsic_metadata_for_deparser_t ig_dprsr_md) {
+    Checksum() ipv4_checksum;
+
     apply {
+        if (meta.update_ipv4_checksum) {
+            hdr.ipv4.hdr_checksum = ipv4_checksum.update({
+                hdr.ipv4.version, hdr.ipv4.ihl, hdr.ipv4.diffserv, hdr.ipv4.total_len,
+                hdr.ipv4.identification, hdr.ipv4.flags, hdr.ipv4.fragment_offset,
+                hdr.ipv4.ttl, hdr.ipv4.protocol, hdr.ipv4.src_addr, hdr.ipv4.dst_addr });
+        }
+        packet.emit(hdr.bridge);
         packet.emit(hdr.ethernet);
         packet.emit(hdr.result);
         packet.emit(hdr.ipv4);
@@ -503,42 +626,84 @@ control SwitchIngressDeparser(
     }
 }
 
-parser EmptyEgressParser(
+parser SwitchEgressParser(
         packet_in pkt,
-        out empty_headers_t hdr,
-        out empty_metadata_t meta,
+        out egress_headers_t hdr,
+        out egress_metadata_t meta,
         out egress_intrinsic_metadata_t eg_intr_md) {
     state start {
         pkt.extract(eg_intr_md);
+        pkt.extract(hdr.bridge);
+        pkt.extract(hdr.ethernet);
         transition accept;
     }
 }
 
-control EmptyEgress(
-        inout empty_headers_t hdr,
-        inout empty_metadata_t meta,
+control SwitchEgress(
+        inout egress_headers_t hdr,
+        inout egress_metadata_t meta,
         in egress_intrinsic_metadata_t eg_intr_md,
         in egress_intrinsic_metadata_from_parser_t eg_prsr_md,
         inout egress_intrinsic_metadata_for_deparser_t eg_dprsr_md,
         inout egress_intrinsic_metadata_for_output_port_t eg_oport_md) {
-    apply { }
+    Counter<bit<64>, bit<8>>(CLASS_COUNTER_SIZE, CounterType_t.PACKETS_AND_BYTES) class_packets;
+
+    // The classification decides only whether the packet leaves untagged,
+    // with the PacketDT result shim, or not at all.
+    action forward_untagged() { }
+
+    action forward_tagged() {
+        hdr.result.setValid();
+        hdr.result.original_ether_type = hdr.ethernet.ether_type;
+        hdr.result.class_id = hdr.bridge.class_id;
+        hdr.result.state_valid = hdr.bridge.state_valid;
+        hdr.result.state_status = hdr.bridge.state_status;
+        hdr.result.reserved = 0;
+        hdr.ethernet.ether_type = ETHERTYPE_PACKETDT;
+    }
+
+    action drop_class() { eg_dprsr_md.drop_ctl = 1; }
+
+    table class_policy {
+        key = {
+            hdr.bridge.class_id : exact;
+            hdr.bridge.state_valid : exact;
+        }
+        actions = { forward_untagged; forward_tagged; drop_class; }
+        size = 512;
+        default_action = forward_untagged();
+    }
+
+    apply {
+        // A flooded frame is never sent back out of the port it arrived on.
+        if (hdr.bridge.flooded == 1 && eg_intr_md.egress_port == hdr.bridge.ingress_port) {
+            eg_dprsr_md.drop_ctl = 1;
+        } else if (hdr.bridge.classified == 1) {
+            class_packets.count(hdr.bridge.class_id);
+            class_policy.apply();
+        }
+    }
 }
 
-control EmptyEgressDeparser(
+control SwitchEgressDeparser(
         packet_out pkt,
-        inout empty_headers_t hdr,
-        in empty_metadata_t meta,
+        inout egress_headers_t hdr,
+        in egress_metadata_t meta,
         in egress_intrinsic_metadata_for_deparser_t eg_dprsr_md) {
-    apply { }
+    // The bridged header is not emitted, so it leaves the packet here.
+    apply {
+        pkt.emit(hdr.ethernet);
+        pkt.emit(hdr.result);
+    }
 }
 
 Pipeline(
     SwitchIngressParser(),
     SwitchIngress(),
     SwitchIngressDeparser(),
-    EmptyEgressParser(),
-    EmptyEgress(),
-    EmptyEgressDeparser()
+    SwitchEgressParser(),
+    SwitchEgress(),
+    SwitchEgressDeparser()
 ) pipe;
 
 Switch(pipe) main;

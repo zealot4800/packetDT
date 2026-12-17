@@ -1,0 +1,35 @@
+board: alveo_u55c
+tool_version: "2024.2"
+clock:
+  frequency_mhz: 250
+nodes:
+  - id: ingress
+    type: axis_input
+    stream_width: 512
+  - id: ingress_gate
+    type: axis_throttle
+    source: statedt_axis_throttle.v
+    module: statedt_axis_throttle
+    stream_width: 512
+    init_cycles: 32768
+    gap_cycles: 16
+  - id: packetdt_pipeline
+    type: vitis_net_p4
+    source: packetdt.p4
+    stream_width: 512
+    user_extern:
+      module: statedt_extern_wrapper
+      rtl:
+        - statedt_extern.sv
+        - packetdt_model.svh
+        - statedt_extern_wrapper.v
+  - id: egress
+    type: axis_output
+    stream_width: 512
+links:
+  - from: ingress.axis_out
+    to: ingress_gate.axis_in
+  - from: ingress_gate.axis_out
+    to: packetdt_pipeline.axis_in
+  - from: packetdt_pipeline.axis_out
+    to: egress.axis_in

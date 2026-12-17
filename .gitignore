@@ -20,6 +20,5 @@ src/packetdt.egg-info/*
 .ipcache/
 .Xil/
 *.log
-p4/tools/
 *.pdf
 R_paper/*
