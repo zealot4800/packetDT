@@ -19,9 +19,8 @@ import numpy as np
 import pandas as pd
 
 from .config import load_experiment_config
+from .data import SPLIT_KEYS as SPLITS
 
-
-SPLITS = ("ungrouped_train_df", "ungrouped_test_df")
 FILENAMES = ("dataset_df_p0.pkl", "dataset_df_p1.pkl", "dataset_df_p4.pkl", "dataset_df_p1024.pkl")
 CONFIGS = (
     "cic_ids_2017.yaml", "cic_ids_2018.yaml",
@@ -30,11 +29,7 @@ CONFIGS = (
 
 
 def invalid_feature_rows(frame: pd.DataFrame, dataset) -> np.ndarray:
-    metadata = {
-        dataset.label_column, dataset.flow_id_column, dataset.window_column,
-        dataset.phase_column, dataset.packet_column, "Packet ID",
-    }
-    features = frame.drop(columns=list(metadata), errors="ignore")
+    features = frame.drop(columns=[dataset.label_column, *dataset.metadata_columns], errors="ignore")
     if features.empty:
         raise ValueError("prepared frame has no feature columns")
     bad = features.isna().any(axis=1).to_numpy(copy=True)

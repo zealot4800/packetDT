@@ -1,165 +1,12 @@
+"""Decision-tree training, inspection and scoring shared by all architectures."""
 from __future__ import annotations
 
-import json
-import math
-import pickle
-from dataclasses import asdict, dataclass
-from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import numpy as np
 import pandas as pd
-from sklearn.metrics import f1_score, precision_recall_fscore_support
+from sklearn.metrics import f1_score
 from sklearn.tree import DecisionTreeClassifier
-
-from .data import DatasetSplit
-
-
-METRICS_COLUMNS = [
-    "dataset",
-    "target",
-    "model",
-    "seed",
-    "scope",
-    "flow_count",
-    "flows_used",
-    "test_samples",
-    "macro_f1",
-    "weighted_f1",
-    "max_depth",
-    "tree_nodes",
-    "num_thresholds",
-    "num_features",
-    "feature_state_bits",
-    "metadata_bits",
-    "logical_entry_bits",
-    "aligned_entry_bits",
-    "register_words_per_flow",
-    "estimated_flow_capacity",
-    "feature_table_entries",
-    "tree_table_entries",
-    "total_table_entries",
-    "tcam_blocks",
-    "tcam_stages",
-    "tcam_capacity_mb",
-    "tcam_memory_mb",
-    "within_tcam_capacity",
-    "within_stage_budget",
-    "within_backend_limits",
-    "target_feasible",
-]
-
-
-@dataclass
-class ModelResult:
-    model: str
-    dataset: str
-    target: str
-    seed: int
-    macro_f1: float | None
-    weighted_f1: float | None
-    max_depth: int | None
-    num_features: int | None
-    tree_nodes: int | None = None
-    num_thresholds: int | None = None
-    test_samples: int | None = None
-    num_partitions: int | None = None
-    feature_state_bits: int | None = None
-    metadata_bits: int | None = None
-    logical_entry_bits: int | None = None
-    aligned_entry_bits: int | None = None
-    estimated_flow_capacity: int | None = None
-    feature_table_entries: int | None = None
-    tree_table_entries: int | None = None
-    total_table_entries: int | None = None
-    tcam_blocks: int | None = None
-    tcam_stages: int | None = None
-    tcam_capacity_mb: float | None = None
-    tcam_memory_mb: float | None = None
-    register_words_per_flow: int | None = None
-    within_tcam_capacity: bool | None = None
-    within_stage_budget: bool | None = None
-    within_backend_limits: bool = True
-    target_feasible: bool | None = None
-
-    def metrics_row(self) -> dict[str, Any]:
-        values = {key: _clean(value) for key, value in asdict(self).items()}
-        return {
-            "dataset": values["dataset"],
-            "target": values["target"],
-            "model": values["model"],
-            "seed": values["seed"],
-            "scope": "evaluation",
-            "flow_count": "",
-            "flows_used": "",
-            "test_samples": values["test_samples"],
-            "macro_f1": values["macro_f1"],
-            "weighted_f1": values["weighted_f1"],
-            "max_depth": values["max_depth"],
-            "num_features": values["num_features"],
-            "num_partitions": values["num_partitions"],
-            **{
-                column: values[column]
-                for column in METRICS_COLUMNS
-                if column in values
-                and column
-                not in {
-                    "dataset",
-                    "target",
-                    "model",
-                    "seed",
-                    "test_samples",
-                    "macro_f1",
-                    "weighted_f1",
-                    "max_depth",
-                    "num_features",
-                    "num_partitions",
-                }
-            },
-        }
-
-    @classmethod
-    def from_resources(
-        cls,
-        *,
-        model: str,
-        dataset: str,
-        target: str,
-        seed: int,
-        macro_f1: float,
-        weighted_f1: float,
-        max_depth: int,
-        num_features: int,
-        test_samples: int,
-        resources: Any,
-        num_partitions: int = 1,
-    ) -> "ModelResult":
-        resource_fields = {
-            name: getattr(resources, name)
-            for name in cls.__dataclass_fields__
-            if hasattr(resources, name)
-        }
-        return cls(
-            model=model,
-            dataset=dataset,
-            target=target,
-            seed=seed,
-            macro_f1=macro_f1,
-            weighted_f1=weighted_f1,
-            max_depth=max_depth,
-            num_features=num_features,
-            test_samples=test_samples,
-            num_partitions=num_partitions,
-            **resource_fields,
-        )
-
-
-def _clean(value: Any) -> Any:
-    if value is None:
-        return ""
-    if isinstance(value, float) and math.isnan(value):
-        return ""
-    return value
 
 
 def create_decision_tree(max_depth: int, seed: int) -> DecisionTreeClassifier:
@@ -202,7 +49,21 @@ def select_top_k_features(
     return ranked.head(max_features)["feature"].tolist()
 
 
-def extract_tree_nodes(model: DecisionTreeClassifier, feature_names: list[str]) -> list[dict[str, Any]]:
+def calculate_macro_f1(y_true: pd.Series | np.ndarray, y_pred: np.ndarray) -> float:
+    """Average over labels present in truth; unsupported labels are not scored."""
+    labels = np.unique(np.asarray(y_true))
+    if not len(labels):
+        return 0.0
+    return float(f1_score(y_true, y_pred, labels=labels, average="macro", zero_division=0))
+
+
+def calculate_weighted_f1(y_true: pd.Series | np.ndarray, y_pred: np.ndarray) -> float:
+    if not len(y_true):
+        return 0.0
+    return float(f1_score(y_true, y_pred, average="weighted", zero_division=0))
+
+
+def extract_tree_nodes(model: Any, feature_names: list[str]) -> list[dict[str, Any]]:
     tree = model.tree_
     nodes = []
     for node_id in range(tree.node_count):
@@ -222,57 +83,7 @@ def extract_tree_nodes(model: DecisionTreeClassifier, feature_names: list[str]) 
     return nodes
 
 
-def extract_thresholds_by_feature(model: DecisionTreeClassifier, feature_names: list[str]) -> dict[str, tuple[float, ...]]:
-    thresholds: dict[str, set[float]] = {}
-    for feature_index, threshold in zip(model.tree_.feature, model.tree_.threshold):
-        if feature_index >= 0:
-            thresholds.setdefault(feature_names[int(feature_index)], set()).add(float(threshold))
-    return {feature: tuple(sorted(values)) for feature, values in sorted(thresholds.items())}
-
-
-def predict_with_path(model: DecisionTreeClassifier, X: pd.DataFrame) -> tuple[np.ndarray, list[list[int]]]:
-    predictions = model.predict(X)
-    indicator = model.decision_path(X)
-    paths = []
-    for row_id in range(X.shape[0]):
-        paths.append(indicator.indices[indicator.indptr[row_id] : indicator.indptr[row_id + 1]].tolist())
-    return predictions, paths
-
-
-def calculate_macro_f1(y_true: pd.Series | np.ndarray, y_pred: np.ndarray) -> float:
-    """Average over labels present in truth; unsupported labels are not scored."""
-    labels = np.unique(np.asarray(y_true))
-    if not len(labels):
-        return 0.0
-    return float(f1_score(y_true, y_pred, labels=labels, average="macro", zero_division=0))
-
-
-def calculate_weighted_f1(y_true: pd.Series | np.ndarray, y_pred: np.ndarray) -> float:
-    return float(f1_score(y_true, y_pred, average="weighted", zero_division=0))
-
-
-def save_class_metrics(path: Path, y_true: pd.Series | np.ndarray, y_pred: np.ndarray) -> None:
-    """Save per-label quality and support, including predicted-only labels."""
-    truth = np.asarray(y_true)
-    pred = np.asarray(y_pred)
-    labels = np.unique(np.concatenate([truth, pred]))
-    precision, recall, scores, support = precision_recall_fscore_support(
-        truth, pred, labels=labels, zero_division=0,
-    )
-    frame = pd.DataFrame({
-        "label": labels.astype(str),
-        "test_support": support.astype(int),
-        "predicted_count": [(pred == label).sum() for label in labels],
-        "precision": precision,
-        "recall": recall,
-        "f1": scores,
-        "included_in_macro": support > 0,
-    })
-    path.parent.mkdir(parents=True, exist_ok=True)
-    frame.to_csv(path, index=False)
-
-
-def serialize_tree(model: DecisionTreeClassifier, feature_names: list[str]) -> dict[str, Any]:
+def serialize_tree(model: Any, feature_names: list[str]) -> dict[str, Any]:
     return {
         "comparison_semantics": "left: value <= threshold, right: value > threshold",
         "features": feature_names,
@@ -281,122 +92,76 @@ def serialize_tree(model: DecisionTreeClassifier, feature_names: list[str]) -> d
     }
 
 
-def write_json(path: str | Path, payload: dict[str, Any]) -> None:
-    with open(path, "w", encoding="utf-8") as handle:
-        json.dump(payload, handle, indent=2, default=str)
+def extract_thresholds_by_feature(model: Any, feature_names: list[str]) -> dict[str, tuple[float, ...]]:
+    """Sorted split thresholds of every feature the tree actually uses."""
+    thresholds: dict[str, set[float]] = {}
+    for feature_index, threshold in zip(model.tree_.feature, model.tree_.threshold):
+        if feature_index >= 0:
+            thresholds.setdefault(feature_names[int(feature_index)], set()).add(float(threshold))
+    return {feature: tuple(sorted(values)) for feature, values in sorted(thresholds.items())}
 
 
-def write_metrics_rows(
-    output_path: Path,
-    rows: list[dict[str, Any]],
-    *,
-    replace_scope: str,
-    preserve_other_scopes: bool = True,
-) -> None:
-    if not rows:
-        return
-    _validate_metrics_rows(rows, expected_scope=replace_scope)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
+# Threshold bins: feature i with sorted thresholds t_0 < ... < t_{n-1} is coded
+# as the number of thresholds strictly below its value, so bin b <= k exactly
+# when value <= t_k. IIsy and NetBeacon both map leaves to ranges of these bins.
 
-    existing = pd.DataFrame(columns=METRICS_COLUMNS)
-    if preserve_other_scopes and output_path.exists():
-        candidate = pd.read_csv(output_path)
-        if set(candidate.columns).issubset(METRICS_COLUMNS) and {"scope", "macro_f1", "weighted_f1"}.issubset(candidate.columns):
-            existing = candidate[candidate["scope"] != replace_scope].reindex(columns=METRICS_COLUMNS).copy()
-
-    new_rows = pd.DataFrame(rows, columns=METRICS_COLUMNS)
-    combined = pd.concat([existing, new_rows], ignore_index=True)
-    scope_order = combined["scope"].map({"evaluation": 0, "flow_scaling": 1}).fillna(2)
-    combined = (
-        combined.assign(__scope_order=scope_order)
-        .sort_values(["__scope_order", "flow_count"], na_position="first")
-        .drop(columns="__scope_order")
-        .reset_index(drop=True)
+def feature_thresholds(model: DecisionTreeClassifier, num_features: int) -> tuple[tuple[float, ...], ...]:
+    """Sorted split thresholds per feature position; empty for unused features."""
+    tree = model.tree_
+    if tree.n_features != num_features:
+        raise ValueError("feature count does not match the trained tree")
+    return tuple(
+        tuple(sorted({float(tree.threshold[node]) for node in range(tree.node_count)
+                      if tree.feature[node] == index}))
+        for index in range(num_features)
     )
-    _validate_metrics_rows(combined.to_dict("records"))
-
-    temporary_path = output_path.with_suffix(".tmp.csv")
-    combined.to_csv(temporary_path, index=False, encoding="utf-8")
-    temporary_path.replace(output_path)
 
 
-def _validate_metrics_rows(
-    rows: list[dict[str, Any]],
-    expected_scope: str | None = None,
-) -> None:
-    for position, row in enumerate(rows, start=1):
-        scope = str(row.get("scope", ""))
-        if scope not in {"evaluation", "flow_scaling"}:
-            raise ValueError(f"metrics row {position} has invalid scope: {scope!r}")
-        if expected_scope is not None and scope != expected_scope:
-            raise ValueError(f"metrics row {position} must use scope {expected_scope!r}")
-        for field in ["dataset", "target", "model"]:
-            if not str(row.get(field, "")).strip():
-                raise ValueError(f"metrics row {position} has no {field}")
-        seed = _required_int(row, "seed", position)
-        if seed <= 0:
-            raise ValueError(f"metrics row {position} seed must be positive")
-        for metric in ("macro_f1", "weighted_f1"):
-            score = _required_float(row, metric, position)
-            if not 0.0 <= score <= 1.0:
-                raise ValueError(f"metrics row {position} {metric} must be in [0, 1]")
-        for field in ["test_samples"]:
-            if _required_int(row, field, position) <= 0:
-                raise ValueError(f"metrics row {position} {field} must be positive")
-        if _required_int(row, "num_features", position) < 0:
-            raise ValueError(f"metrics row {position} num_features cannot be negative")
-        if _required_int(row, "max_depth", position) < 0:
-            raise ValueError(f"metrics row {position} max_depth cannot be negative")
-        if scope == "flow_scaling":
-            flow_count = _required_int(row, "flow_count", position)
-            flows_used = _required_int(row, "flows_used", position)
-            if flow_count <= 0 or not 0 <= flows_used <= flow_count:
-                raise ValueError(f"metrics row {position} has invalid flow counts")
-        for field in ["tree_nodes", "num_thresholds", "feature_state_bits",
-                      "aligned_entry_bits", "estimated_flow_capacity"]:
-            value = row.get(field)
-            if value != "" and value is not None and not pd.isna(value):
-                if _required_float(row, field, position) < 0:
-                    raise ValueError(f"metrics row {position} {field} cannot be negative")
-        _required_bool(row, "target_feasible", position)
+def leaf_bin_ranges(
+    model: DecisionTreeClassifier, thresholds: tuple[tuple[float, ...], ...],
+) -> Iterator[tuple[int, tuple[tuple[int, int], ...]]]:
+    """Yield each leaf with its inclusive (low, high) bin range per feature."""
+    tree = model.tree_
+    positions = [{value: index for index, value in enumerate(values)} for values in thresholds]
+    stack = [(0, tuple((0, len(values)) for values in thresholds))]
+    while stack:
+        node, bounds = stack.pop()
+        left = int(tree.children_left[node])
+        right = int(tree.children_right[node])
+        if left == right:
+            yield node, bounds
+            continue
+        index = int(tree.feature[node])
+        split = positions[index][float(tree.threshold[node])]
+        low, high = bounds[index]
+        if low <= split:
+            stack.append((left, bounds[:index] + ((low, min(high, split)),) + bounds[index + 1:]))
+        if split < high:
+            stack.append((right, bounds[:index] + ((max(low, split + 1), high),) + bounds[index + 1:]))
 
 
-def _required_float(row: dict[str, Any], field: str, position: int) -> float:
-    value = row.get(field)
-    if value == "" or value is None or pd.isna(value):
-        raise ValueError(f"metrics row {position} has no {field}")
-    number = float(value)
-    if not math.isfinite(number):
-        raise ValueError(f"metrics row {position} {field} must be finite")
-    return number
+def encode_bins(X: pd.DataFrame, features: tuple[str, ...],
+                thresholds: tuple[tuple[float, ...], ...]) -> np.ndarray:
+    # sklearn compares float32 inputs against float64 thresholds.
+    values = X[list(features)].to_numpy(dtype=np.float32, copy=False)
+    bins = np.empty(values.shape, dtype=np.int32)
+    for index, feature_values in enumerate(thresholds):
+        bins[:, index] = np.searchsorted(feature_values, values[:, index], side="left")
+    return bins
 
 
-def _required_int(row: dict[str, Any], field: str, position: int) -> int:
-    value = _required_float(row, field, position)
-    if not value.is_integer():
-        raise ValueError(f"metrics row {position} {field} must be an integer")
-    return int(value)
-
-
-def _required_bool(row: dict[str, Any], field: str, position: int) -> bool:
-    value = row.get(field)
-    if isinstance(value, (bool, np.bool_)):
-        return bool(value)
-    normalized = str(value).strip().lower()
-    if normalized in {"true", "1"}:
-        return True
-    if normalized in {"false", "0"}:
-        return False
-    raise ValueError(f"metrics row {position} {field} must be boolean")
-
-
-def save_model_artifacts(output_dir: Path, result: ModelResult, model_payload: Any, *, config=None) -> None:
-    output_dir.mkdir(parents=True, exist_ok=True)
-    write_metrics_rows(
-        output_dir / "metrics.csv",
-        [result.metrics_row()],
-        replace_scope="evaluation",
-    )
-    (output_dir / "summary.json").unlink(missing_ok=True)
-    with open(output_dir / "model.pkl", "wb") as handle:
-        pickle.dump(model_payload, handle)
+def rows_by_bin_range(bins: np.ndarray, thresholds: tuple[tuple[float, ...], ...],
+                      ranges: list[tuple[tuple[int, ...], tuple[int, ...]]], name: str) -> Iterator[np.ndarray]:
+    """Yield the row mask of each (lower, upper) range; they must partition the rows."""
+    matched = np.zeros(len(bins), dtype=bool)
+    for lower, upper in ranges:
+        selected = np.ones(len(bins), dtype=bool)
+        for index, (low, high) in enumerate(zip(lower, upper)):
+            if low != 0 or high != len(thresholds[index]):
+                selected &= (bins[:, index] >= low) & (bins[:, index] <= high)
+        if np.any(selected & matched):
+            raise AssertionError(f"{name} overlap")
+        matched |= selected
+        yield selected
+    if not np.all(matched):
+        raise AssertionError(f"{name} do not cover all samples")

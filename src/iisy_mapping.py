@@ -14,6 +14,8 @@ import numpy as np
 import pandas as pd
 from sklearn.tree import DecisionTreeClassifier
 
+from .tree import encode_bins, feature_thresholds, leaf_bin_ranges, rows_by_bin_range
+
 
 @dataclass(frozen=True)
 class IISyRule:
@@ -57,81 +59,35 @@ class IISyProgram:
 
     @classmethod
     def compile(cls, model: DecisionTreeClassifier, features: list[str]) -> "IISyProgram":
-        tree = model.tree_
-        if tree.n_features != len(features):
-            raise ValueError("feature count does not match the trained tree")
-        thresholds = tuple(
-            tuple(sorted({float(tree.threshold[node]) for node in range(tree.node_count)
-                          if tree.feature[node] == feature_index}))
-            for feature_index in range(len(features))
-        )
-        positions = [{value: index for index, value in enumerate(values)} for values in thresholds]
+        thresholds = feature_thresholds(model, len(features))
         widths = tuple(max(1, math.ceil(math.log2(len(values) + 1))) for values in thresholds)
         leaves: list[IISyLeafRange] = []
         rules: list[IISyRule] = []
-        initial = tuple((0, len(values)) for values in thresholds)
-        stack = [(0, initial)]
-        while stack:
-            node, bounds = stack.pop()
-            left = int(tree.children_left[node])
-            right = int(tree.children_right[node])
-            if left == right:
-                label = model.classes_[tree.value[node][0].argmax()]
-                lower = tuple(bound[0] for bound in bounds)
-                upper = tuple(bound[1] for bound in bounds)
-                leaves.append(IISyLeafRange(node, lower, upper, label))
-                covers = [
-                    [(0, 0)] if lo == 0 and hi == len(thresholds[index])
-                    else _prefix_cover(lo, hi, width)
-                    for index, ((lo, hi), width) in enumerate(zip(bounds, widths))
-                ]
-                for combination in itertools.product(*covers):
-                    rules.append(IISyRule(
-                        node,
-                        tuple(code for code, _ in combination),
-                        tuple(mask for _, mask in combination),
-                        label,
-                    ))
-                continue
-            feature_index = int(tree.feature[node])
-            split_code = positions[feature_index][float(tree.threshold[node])]
-            low, high = bounds[feature_index]
-            if low <= split_code:
-                branch = list(bounds)
-                branch[feature_index] = (low, min(high, split_code))
-                stack.append((left, tuple(branch)))
-            if split_code < high:
-                branch = list(bounds)
-                branch[feature_index] = (max(low, split_code + 1), high)
-                stack.append((right, tuple(branch)))
+        for leaf, bounds in leaf_bin_ranges(model, thresholds):
+            label = model.classes_[model.tree_.value[leaf][0].argmax()]
+            leaves.append(IISyLeafRange(
+                leaf, tuple(low for low, _ in bounds), tuple(high for _, high in bounds), label))
+            covers = [
+                [(0, 0)] if low == 0 and high == len(thresholds[index])
+                else _prefix_cover(low, high, width)
+                for index, ((low, high), width) in enumerate(zip(bounds, widths))
+            ]
+            for combination in itertools.product(*covers):
+                rules.append(IISyRule(
+                    leaf,
+                    tuple(code for code, _ in combination),
+                    tuple(mask for _, mask in combination),
+                    label,
+                ))
         return cls(tuple(features), thresholds, widths, leaves, rules)
 
-    @property
-    def feature_table_entries(self) -> int:
-        return sum(len(values) + 1 for values in self.thresholds)
-
-    def encode(self, X: pd.DataFrame) -> np.ndarray:
-        values = X[list(self.features)].to_numpy(dtype=np.float32, copy=False)
-        codes = np.empty(values.shape, dtype=np.int32)
-        for feature_index, thresholds in enumerate(self.thresholds):
-            codes[:, feature_index] = np.searchsorted(thresholds, values[:, feature_index], side="left")
-        return codes
-
     def predict(self, X: pd.DataFrame) -> np.ndarray:
-        codes = self.encode(X)
-        predictions = np.empty(len(codes), dtype=object)
-        matched = np.zeros(len(codes), dtype=bool)
-        for leaf in self.leaf_ranges:
-            selection = np.ones(len(codes), dtype=bool)
-            for index, (low, high) in enumerate(zip(leaf.lower, leaf.upper)):
-                if low != 0 or high != len(self.thresholds[index]):
-                    selection &= (codes[:, index] >= low) & (codes[:, index] <= high)
-            if np.any(selection & matched):
-                raise AssertionError("IIsy classification ranges overlap")
-            predictions[selection] = leaf.label
-            matched |= selection
-        if not np.all(matched):
-            raise AssertionError("IIsy classification ranges do not cover all samples")
+        bins = encode_bins(X, self.features, self.thresholds)
+        predictions = np.empty(len(bins), dtype=object)
+        ranges = [(leaf.lower, leaf.upper) for leaf in self.leaf_ranges]
+        for leaf, rows in zip(self.leaf_ranges, rows_by_bin_range(
+                bins, self.thresholds, ranges, "IIsy classification ranges")):
+            predictions[rows] = leaf.label
         return predictions
 
     def mapping_summary(self) -> dict[str, object]:
@@ -142,7 +98,7 @@ class IISyProgram:
                 for feature, thresholds, width in zip(self.features, self.thresholds, self.code_widths)
             ],
             "feature_tables": len(self.features),
-            "feature_table_logical_entries": self.feature_table_entries,
+            "feature_table_logical_entries": sum(len(values) + 1 for values in self.thresholds),
             "classification_table_rules": len(self.classification_rules),
             "classification_rules": [
                 {"leaf": rule.leaf, "codes": rule.codes, "masks": rule.masks,

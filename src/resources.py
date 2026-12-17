@@ -1,3 +1,4 @@
+"""Analytical switch-resource estimates for every architecture."""
 from __future__ import annotations
 
 import math
@@ -8,27 +9,16 @@ from .config import TargetConfig
 BITS_PER_MB = 8_000_000
 
 
-@dataclass(frozen=True)
-class TargetProfile:
-    name: str
-    feature_width: int
-    node_id_width: int
-    num_ma_units: int
-    bookkeeping_stages: int
-    iat_bookkeeping_stages: int
-    tcam_capacity_mb: float
-    state_memory_mb: float
-    resubmission_bits_per_pkt: int
-    resubmission_bw_gbps: float
-    tcam_entry_width_bits: int
-    tcam_entries_per_block: int
-    tcam_blocks_per_stage: int
-    sram_bits_per_stage: int
-    register_word_bits: int
+class TargetProfile(TargetConfig):
+    """The target limits the estimators read; identical to the loaded config.
+
+    Estimators accept `config.target` directly. This name remains for scripts
+    that build the profile explicitly.
+    """
 
     @classmethod
     def from_config(cls, config: TargetConfig) -> "TargetProfile":
-        return cls(**config.__dict__)
+        return cls(**vars(config))
 
 
 @dataclass
@@ -54,24 +44,24 @@ class ResourceReport:
     target_feasible: bool = True
 
 
-def allocated_tcam_entries(entries: int, key_width_bits: int, target: TargetProfile) -> int:
+def allocated_tcam_entries(entries: int, key_width_bits: int, target: TargetConfig) -> int:
     rounded_entries = max(target.tcam_entries_per_block, math.ceil(entries / target.tcam_entries_per_block) * target.tcam_entries_per_block)
     width_blocks = max(1, math.ceil(key_width_bits / target.tcam_entry_width_bits))
     return rounded_entries * width_blocks
 
 
-def tcam_stage_count(entries: int, key_width_bits: int, target: TargetProfile) -> int:
+def tcam_stage_count(entries: int, key_width_bits: int, target: TargetConfig) -> int:
     allocated = allocated_tcam_entries(entries, key_width_bits, target)
     per_stage = target.tcam_entries_per_block * target.tcam_blocks_per_stage
     return max(1, math.ceil(allocated / per_stage))
 
 
-def tcam_block_count(entries: int, key_width_bits: int, target: TargetProfile) -> int:
+def tcam_block_count(entries: int, key_width_bits: int, target: TargetConfig) -> int:
     allocated = allocated_tcam_entries(entries, key_width_bits, target)
     return math.ceil(allocated / target.tcam_entries_per_block)
 
 
-def tcam_memory_bits(entries: int, key_width_bits: int, target: TargetProfile) -> int:
+def tcam_memory_bits(entries: int, key_width_bits: int, target: TargetConfig) -> int:
     return allocated_tcam_entries(entries, key_width_bits, target) * target.tcam_entry_width_bits
 
 
@@ -79,7 +69,7 @@ def aligned_register_entry_bits(logical_bits: int, word_bits: int = 32) -> int:
     return max(word_bits, math.ceil(logical_bits / word_bits) * word_bits)
 
 
-def register_words_per_flow(aligned_bits: int, target: TargetProfile) -> int:
+def register_words_per_flow(aligned_bits: int, target: TargetConfig) -> int:
     return max(1, math.ceil(aligned_bits / target.register_word_bits))
 
 
@@ -87,12 +77,12 @@ def estimated_flow_capacity(memory_mb: float, aligned_bits: int) -> int:
     return int((memory_mb * BITS_PER_MB) // aligned_bits)
 
 
-def state_update_stages(num_stateful_features: int, target: TargetProfile) -> int:
+def state_update_stages(num_stateful_features: int) -> int:
     return max(0, math.ceil(num_stateful_features / 4))
 
 
 def _tree_report(
-    target: TargetProfile,
+    target: TargetConfig,
     num_features: int,
     tree_entries: int,
     feature_entries: int = 0,
@@ -144,12 +134,12 @@ def _tree_report(
     )
 
 
-def estimate_splidt_resources(target: TargetProfile, num_features: int, feature_entries: int, tree_entries: int) -> ResourceReport:
+def estimate_splidt_resources(target: TargetConfig, num_features: int, feature_entries: int, tree_entries: int) -> ResourceReport:
     # SpliDT time-shares k feature registers across partitions; metadata carries
     # the active subtree/window bookkeeping needed to reuse those registers.
     feature_state_bits = num_features * target.feature_width
     metadata_bits = target.node_id_width + target.feature_width + (target.iat_bookkeeping_stages * target.feature_width)
-    extra_stages = target.bookkeeping_stages + target.iat_bookkeeping_stages + state_update_stages(num_features, target)
+    extra_stages = target.bookkeeping_stages + target.iat_bookkeeping_stages + state_update_stages(num_features)
     report = _tree_report(
         target,
         num_features,
@@ -165,30 +155,24 @@ def estimate_splidt_resources(target: TargetProfile, num_features: int, feature_
 
 
 def estimate_llsy_resources(
-    target: TargetProfile,
+    target: TargetConfig,
     feature_ranges: tuple[int, ...],
     code_widths: tuple[int, ...],
     classification_rules: int,
-    stateful_features: int = 0,
 ) -> ResourceReport:
     """Lower-bound TCAM cost for IIsy's feature and classification tables.
 
-    A logical feature interval may need several physical TCAM range entries.
-    Target feasibility therefore requires a real switch backend.
+    IIsy classifies single packets, so it keeps no per-flow state. A logical
+    feature interval may need several physical TCAM range entries; target
+    feasibility therefore requires a real switch backend.
     """
     if len(feature_ranges) != len(code_widths):
         raise ValueError("feature table and code widths must align")
     feature_blocks = sum(tcam_block_count(count, target.feature_width, target) for count in feature_ranges)
-    code_key_width = sum(code_widths)
-    classification_blocks = tcam_block_count(classification_rules, code_key_width, target)
+    classification_blocks = tcam_block_count(classification_rules, sum(code_widths), target)
     total_blocks = feature_blocks + classification_blocks
-    feature_stages = math.ceil(feature_blocks / target.tcam_blocks_per_stage)
-    classification_stages = math.ceil(classification_blocks / target.tcam_blocks_per_stage)
-    stages = feature_stages + classification_stages
-    if stateful_features:
-        stages += target.bookkeeping_stages + state_update_stages(stateful_features, target)
-    state_bits = stateful_features * target.feature_width
-    aligned_bits = aligned_register_entry_bits(state_bits, target.register_word_bits) if state_bits else None
+    stages = (math.ceil(feature_blocks / target.tcam_blocks_per_stage)
+              + math.ceil(classification_blocks / target.tcam_blocks_per_stage))
     memory_mb = total_blocks * target.tcam_entries_per_block * target.tcam_entry_width_bits / BITS_PER_MB
     return ResourceReport(
         feature_table_entries=sum(feature_ranges),
@@ -198,12 +182,8 @@ def estimate_llsy_resources(
         tcam_stages=stages,
         tcam_capacity_mb=target.tcam_capacity_mb,
         tcam_memory_mb=memory_mb,
-        feature_state_bits=state_bits,
+        feature_state_bits=0,
         metadata_bits=0,
-        logical_entry_bits=state_bits if state_bits else None,
-        aligned_entry_bits=aligned_bits,
-        register_words_per_flow=register_words_per_flow(aligned_bits, target) if aligned_bits else None,
-        estimated_flow_capacity=estimated_flow_capacity(target.state_memory_mb, aligned_bits) if aligned_bits else None,
         within_tcam_capacity=memory_mb <= target.tcam_capacity_mb,
         within_stage_budget=stages <= target.num_ma_units,
         within_backend_limits=False,
@@ -212,7 +192,7 @@ def estimate_llsy_resources(
 
 
 def estimate_netbeacon_resources(
-    target: TargetProfile,
+    target: TargetConfig,
     programs: list[object],
     num_flow_features: int,
     num_phases: int,
@@ -221,7 +201,7 @@ def estimate_netbeacon_resources(
 ) -> ResourceReport:
     """Lower-bound storage for phase-qualified range-mark tables and flows."""
     phase_bits = max(1, math.ceil(math.log2(num_phases + 2)))
-    feature_entries = sum(program.feature_table_entries for program in programs)
+    feature_entries = sum(program.mark_width_bits for program in programs)
     tree_entries = sum(len(program.rules) for program in programs)
     feature_blocks = sum(
         tcam_block_count(len(thresholds), target.feature_width + phase_bits, target)
@@ -237,7 +217,7 @@ def estimate_netbeacon_resources(
     tcam_mb = blocks * target.tcam_entries_per_block * target.tcam_entry_width_bits / BITS_PER_MB
     feature_stages = max(1, math.ceil(feature_blocks / target.tcam_blocks_per_stage))
     model_stages = math.ceil(tree_blocks / target.tcam_blocks_per_stage)
-    stages = feature_stages + model_stages + state_update_stages(num_flow_features, target)
+    stages = feature_stages + model_stages + state_update_stages(num_flow_features)
     # IPv4 five-tuple, last-seen time, phase counter, class, and determined bit.
     # Feature accumulators may need more registers than one word per feature.
     counter_bits = max(1, max_phase.bit_length())
@@ -268,7 +248,7 @@ def estimate_netbeacon_resources(
 
 
 def estimate_adaflow_resources(
-    target: TargetProfile,
+    target: TargetConfig,
     num_features: int,
     num_flow_features: int,
     tree_entries: int,
@@ -280,7 +260,7 @@ def estimate_adaflow_resources(
     counter_bits = max(1, math.ceil(math.log2(max_phase + 1)))
     state_bits = num_flow_features * target.feature_width + counter_bits
     metadata_bits = 1  # PrioritySketch's per-flow priority flag.
-    extra_stages = target.bookkeeping_stages + state_update_stages(num_flow_features, target)
+    extra_stages = target.bookkeeping_stages + state_update_stages(num_flow_features)
     report = _tree_report(
         target, num_features, tree_entries, extra_stages=extra_stages,
         state_bits=state_bits, metadata_bits=metadata_bits,
@@ -324,7 +304,7 @@ def plan_leo_layout(max_depth: int, max_leaves: int, subtree_nodes: int) -> list
 
 
 def estimate_leo_resources(
-    target: TargetProfile, num_features: int, max_depth: int,
+    target: TargetConfig, num_features: int, max_depth: int,
     max_leaves: int, subtree_nodes: int = 3,
 ) -> ResourceReport:
     """Class-wide lower-level table estimate, including two update banks.
@@ -348,7 +328,7 @@ def estimate_leo_resources(
         entries += 2 * layer["entries_per_bank"]
     tcam_mb = blocks * target.tcam_entries_per_block * target.tcam_entry_width_bits / BITS_PER_MB
     # The paper places flow registers in ingress and tree lookups in egress.
-    flow_stages = target.bookkeeping_stages + state_update_stages(num_features, target)
+    flow_stages = target.bookkeeping_stages + state_update_stages(num_features)
     stages = max(stages, flow_stages)
     state_bits = num_features * target.feature_width
     # The active bank is one global register bit; subtree ID is packet metadata.
@@ -379,7 +359,7 @@ def estimate_leo_resources(
 
 
 def estimate_packetdt_resources(
-    target: TargetProfile,
+    target: TargetConfig,
     tree_entries: int,
     feature_state_bits: int,
     num_features: int,
@@ -397,7 +377,7 @@ def estimate_packetdt_resources(
         target,
         num_features,
         tree_entries,
-        extra_stages=state_update_stages(num_features, target),
+        extra_stages=state_update_stages(num_features),
         state_bits=feature_state_bits,
         metadata_bits=metadata_bits,
         # The preserved P4 backend has six 16-bit range keys, including unused

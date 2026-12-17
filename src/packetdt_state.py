@@ -2,6 +2,8 @@
 
 Training and optimization live in packetdt.py. This module defines the
 state semantics used by both compilation and equivalence validation.
+The dictionary written by `CompiledPacketDT.to_dict` is the contract with
+the P4 generators under p4/tools.
 """
 from __future__ import annotations
 
@@ -28,23 +30,6 @@ P4_SUPPORTED_FEATURES = (
 # Software training can use up to twenty packet-derived stateful features.
 # Minima start above all threshold regions and update with min; maxima start
 # at region zero and update with max. Counts and sums start at zero.
-STATEFUL_FEATURES = P4_SUPPORTED_FEATURES + (
-    "Total Fwd Packet",
-    "Total Length of Bwd Packet",
-    "Bwd Packet Length Max",
-    "SYN Flag Count",
-    "RST Flag Count",
-    "ACK Flag Count",
-    "CWR Flag Count",
-    "ECE Flag Count",
-    "Fwd Act Data Pkts",
-    "Fwd Header Length",
-    "Bwd Header Length",
-    "Packet Length Min",
-    "Fwd Packet Length Min",
-    "Bwd Packet Length Min",
-)
-
 FEATURE_SEMANTICS = {
     "Packet Length Max": "max",
     "PSH Flag Count": "counter",
@@ -67,6 +52,7 @@ FEATURE_SEMANTICS = {
     "Fwd Packet Length Min": "min",
     "Bwd Packet Length Min": "min",
 }
+STATEFUL_FEATURES = tuple(FEATURE_SEMANTICS)
 
 SEMANTICS_VERSION = 2
 ORIGINAL_FEATURE_STATE_BITS = 16
@@ -107,7 +93,6 @@ class CompiledPacketDT:
     fingerprint_bits: int = DEFAULT_FINGERPRINT_BITS
     direction_bits: int = DIRECTION_BITS
     valid_bits: int = VALID_BITS
-    snapshot_comparison: bool = False
 
     @property
     def feature_state_bits(self) -> int:
@@ -175,13 +160,11 @@ class CompiledPacketDT:
         }
 
     def backend_limitations(self) -> list[str]:
-        reasons = (["controlled snapshot comparison has no online feature extraction backend"]
-                   if self.snapshot_comparison else [])
+        """Reasons the current P4 targets cannot run this model; empty if they can."""
+        reasons = []
         for feature, spec in self.feature_specs.items():
             if feature not in P4_SUPPORTED_FEATURES:
                 reasons.append(f"{feature}: online update is not implemented in the current P4 targets")
-            if spec.semantics == "snapshot":
-                reasons.append(f"{feature}: externally computed snapshot; online feature state is not implemented")
             if spec.cap is not None and spec.cap > 65535:
                 reasons.append(f"{feature}: cap {spec.cap} exceeds the P4 backend's 16-bit limit")
             if spec.semantics == "max" and any(t < 0 or t >= 65535 for t in spec.thresholds):
@@ -190,12 +173,34 @@ class CompiledPacketDT:
             reasons.append("class count exceeds the P4 backend's 8-bit class IDs")
         return reasons
 
+    def encode(self, frame: pd.DataFrame) -> dict[str, np.ndarray]:
+        """Compact state of every used feature for each row."""
+        return {feature: encode_states(frame[feature].to_numpy(), spec)
+                for feature, spec in self.feature_specs.items()}
+
+    def execute(self, states: dict[str, np.ndarray], count: int) -> np.ndarray:
+        """Leaf reached by each of `count` rows when the tree reads only compact state."""
+        nodes = {node["node_id"]: node for node in self.tree["nodes"]}
+        leaves = np.zeros(count, dtype=np.int64)
+        pending = [(0, np.arange(count))]
+        while pending:
+            node_id, rows = pending.pop()
+            node = nodes[node_id]
+            if node["is_leaf"]:
+                leaves[rows] = node_id
+            elif len(rows):
+                feature = node["feature"]
+                left = state_at_most(self.feature_specs[feature], states[feature][rows], node["threshold"])
+                pending.append((node["right_child"], rows[~left]))
+                pending.append((node["left_child"], rows[left]))
+        return leaves
+
     def to_dict(self) -> dict[str, Any]:
         classes = self.tree.get("classes", [])
         specs = {feature: asdict(spec) for feature, spec in self.feature_specs.items()}
         return {
             "model": "PacketDT",
-            "compiler": "packetdt-snapshot-comparison" if self.snapshot_comparison else "packetdt-compact-state",
+            "compiler": "packetdt-compact-state",
             "semantics_version": SEMANTICS_VERSION,
             "feature_state_bits": self.feature_state_bits,
             "state_layout": self.state_layout(),
@@ -215,26 +220,23 @@ def logical_bits_for_states(state_count: int) -> int:
     return 0 if state_count == 1 else math.ceil(math.log2(state_count))
 
 
-def threshold_region(value: float, thresholds: tuple[float, ...]) -> int:
-    value32 = float(np.float32(value))
-    return int(np.searchsorted(np.asarray(thresholds), value32, side="left"))
-
-
-def synthesize_feature_spec(feature: str, thresholds: Iterable[float], *, snapshot: bool = False) -> FeatureStateSpec:
-    if not snapshot and feature not in FEATURE_SEMANTICS:
+def synthesize_feature_spec(feature: str, thresholds: Iterable[float]) -> FeatureStateSpec:
+    if feature not in FEATURE_SEMANTICS:
         raise ValueError(
             f"unsupported PacketDT stateful feature {feature!r}; define its online update semantics first"
         )
     ordered = tuple(sorted(set(float(value) for value in thresholds)))
     if not ordered:
         raise ValueError(f"cannot synthesize PacketDT state for {feature!r} without tree thresholds")
-    semantics = "snapshot" if snapshot else FEATURE_SEMANTICS[feature]
-    if semantics in {"max", "min", "snapshot"}:
+    semantics = FEATURE_SEMANTICS[feature]
+    if semantics in {"max", "min"}:
+        # An extremum only needs the threshold region it currently lies in.
         state_count = len(ordered) + 1
         return FeatureStateSpec(
             feature, semantics, "threshold_region", ordered,
             logical_bits_for_states(state_count), state_count, None,
         )
+    # Counters and sums saturate just above the largest threshold.
     cap = math.floor(max(ordered)) + 1
     if cap < 0:
         raise ValueError(f"{semantics} feature {feature!r} has an invalid negative cap {cap}")
@@ -245,38 +247,27 @@ def synthesize_feature_spec(feature: str, thresholds: Iterable[float], *, snapsh
     )
 
 
-def encode_concrete_value(value: float, spec: FeatureStateSpec) -> int:
-    value32 = float(np.float32(value))
+def encode_states(values: np.ndarray, spec: FeatureStateSpec) -> np.ndarray:
+    """Compact integer state of concrete feature values (float32, like sklearn inputs)."""
+    values = np.asarray(values, dtype=np.float32).astype(float)
     if spec.representation == "threshold_region":
-        return threshold_region(value32, spec.thresholds)
-    _validate_nonnegative_integer(value32, spec.feature)
-    assert spec.cap is not None
-    return min(spec.cap, int(value32))
+        return np.searchsorted(np.asarray(spec.thresholds), values, side="left")
+    return np.minimum(spec.cap, values.astype(np.int64))
 
 
-def predicate_from_abstract(spec: FeatureStateSpec, state: int, threshold: float) -> bool:
+def state_at_most(spec: FeatureStateSpec, states: np.ndarray, threshold: float) -> np.ndarray:
+    """Evaluate the tree predicate `value <= threshold` on compact states."""
     if spec.representation == "threshold_region":
         try:
-            threshold_index = spec.thresholds.index(float(threshold))
+            return states <= spec.thresholds.index(float(threshold))
         except ValueError as exc:
             raise ValueError(f"threshold {threshold} is not compiled for {spec.feature!r}") from exc
-        return state <= threshold_index
-    return state <= threshold
+    return states <= threshold
 
 
-def _validate_nonnegative_integer(value: float, feature: str) -> None:
-    if not math.isfinite(float(value)) or float(value) < 0:
-        raise ValueError(f"PacketDT {feature!r} must contain finite non-negative values")
-    if not float(value).is_integer():
-        raise ValueError(f"PacketDT {feature!r} must contain integer values")
-
-
-def _validate_feature_domain(frame: pd.DataFrame, features: Iterable[str], *, snapshot: bool = False) -> None:
+def validate_feature_domain(frame: pd.DataFrame, features: Iterable[str]) -> None:
+    """Online state only represents finite non-negative values; counts and sums are integers."""
     for feature in features:
-        if snapshot:
-            if not np.isfinite(frame[feature].to_numpy(dtype=np.float32)).all():
-                raise ValueError(f"PacketDT snapshot {feature!r} must fit finite float32 values")
-            continue
         if feature not in FEATURE_SEMANTICS:
             raise ValueError(
                 f"unsupported PacketDT stateful feature {feature!r}; define its online update semantics first"
@@ -286,6 +277,3 @@ def _validate_feature_domain(frame: pd.DataFrame, features: Iterable[str], *, sn
             raise ValueError(f"PacketDT {feature!r} must contain finite non-negative values")
         if FEATURE_SEMANTICS[feature] in {"counter", "sum"} and not np.equal(values, np.floor(values)).all():
             raise ValueError(f"PacketDT {feature!r} must contain integer values")
-
-
-

@@ -1,47 +1,14 @@
+"""AdaFlow: one weighted tree over packet-level and flow-level samples."""
 from __future__ import annotations
 
-from dataclasses import dataclass
-from pathlib import Path
-
 import numpy as np
-from sklearn.tree import DecisionTreeClassifier
 from sklearn.model_selection import GroupShuffleSplit, train_test_split
+from sklearn.tree import DecisionTreeClassifier
 
-from .config import ExperimentConfig
 from .data import DatasetSplit, load_adaflow_dataset
-from .resources import TargetProfile, estimate_adaflow_resources
-from .tree import ModelResult, calculate_macro_f1, calculate_weighted_f1, extract_tree_nodes, fit_tree, save_class_metrics, save_model_artifacts, write_json
-
-
-@dataclass
-class AdaFlowEvaluation:
-    split: DatasetSplit
-    model: DecisionTreeClassifier
-    features: list[str]
-    phases: tuple[int, ...]
-    predictions: np.ndarray
-    summary: dict[str, int | float | str]
-
-
-def summarize_adaflow_samples(
-    split: DatasetSplit, trigger_packet: int,
-) -> dict[str, int | float | str]:
-    """Describe the PL/FL samples without assuming their flow IDs can be joined."""
-    if split.test_sample_phases is None:
-        raise ValueError("AdaFlow evaluation requires sample phases")
-    packet_mask = split.test_sample_phases < trigger_packet
-    summary: dict[str, int | float | str] = {
-        "implementation_scope": "offline aggregated weighted tree with training-only RFE; prepared samples do not support sequential PrioritySketch simulation",
-        "evaluation_unit": "sample",
-        "test_samples": len(split.y_test),
-        "packet_level_samples": int(packet_mask.sum()),
-        "flow_level_samples": int((~packet_mask).sum()),
-    }
-    if split.test_flow_ids is not None:
-        packet_ids = set(split.test_flow_ids.loc[packet_mask].astype(str))
-        flow_ids = set(split.test_flow_ids.loc[~packet_mask].astype(str))
-        summary["shared_flow_ids_between_modalities"] = len(packet_ids & flow_ids)
-    return summary
+from .evaluation import Architecture, ModelEvaluation
+from .resources import estimate_adaflow_resources
+from .tree import calculate_macro_f1, calculate_weighted_f1, extract_tree_nodes, fit_tree
 
 
 def fit_adaflow_tree(
@@ -104,61 +71,55 @@ def fit_adaflow_tree(
     return model, best_features
 
 
-class AdaFlow:
+def summarize_adaflow_samples(
+    split: DatasetSplit, predictions: np.ndarray, trigger_packet: int,
+) -> dict[str, int | float | str]:
+    """Describe and score the PL/FL samples without assuming their flow IDs can be joined."""
+    packet_mask = split.test_sample_phases < trigger_packet
+    summary: dict[str, int | float | str] = {
+        "implementation_scope": "offline aggregated weighted tree with training-only RFE; prepared samples do not support sequential PrioritySketch simulation",
+        "evaluation_unit": "sample",
+        "test_samples": len(split.y_test),
+        "packet_level_samples": int(packet_mask.sum()),
+        "flow_level_samples": int((~packet_mask).sum()),
+    }
+    if split.test_flow_ids is not None:
+        packet_ids = set(split.test_flow_ids.loc[packet_mask].astype(str))
+        flow_ids = set(split.test_flow_ids.loc[~packet_mask].astype(str))
+        summary["shared_flow_ids_between_modalities"] = len(packet_ids & flow_ids)
+    for name, mask in (("packet_level", packet_mask), ("flow_level", ~packet_mask)):
+        if mask.any():
+            truth, predicted = split.y_test.loc[mask], predictions[mask.to_numpy()]
+            summary[f"{name}_macro_f1"] = calculate_macro_f1(truth, predicted)
+            summary[f"{name}_weighted_f1"] = calculate_weighted_f1(truth, predicted)
+    return summary
+
+
+class AdaFlow(Architecture):
     """Offline aggregated-tree baseline with sample-level evaluation."""
 
-    def __init__(self, config: ExperimentConfig):
-        self.config = config
+    key = "adaflow"
+    label = "AdaFlow"
 
-    def evaluate(self) -> AdaFlowEvaluation:
-        settings = self.config.adaflow
-        split, phases = load_adaflow_dataset(
-            self.config.dataset,
-            settings.trigger_packet,
-            settings.phase_delta,
-            settings.num_dense_phases,
-        )
+    def evaluate(self) -> ModelEvaluation:
+        config, settings = self.config, self.config.adaflow
+        split, phases = load_adaflow_dataset(config.dataset, settings)
         model, features = fit_adaflow_tree(
-            split, settings.max_depth, self.config.seed, settings.trigger_packet,
+            split, settings.max_depth, config.seed, settings.trigger_packet,
         )
         predictions = model.predict(split.X_test[features])
-        summary = summarize_adaflow_samples(split, settings.trigger_packet)
-        packet_mask = split.test_sample_phases < settings.trigger_packet
-        for name, mask in (("packet_level", packet_mask), ("flow_level", ~packet_mask)):
-            if mask.any():
-                summary[f"{name}_macro_f1"] = calculate_macro_f1(
-                    split.y_test.loc[mask], predictions[mask.to_numpy()],
-                )
-                summary[f"{name}_weighted_f1"] = calculate_weighted_f1(
-                    split.y_test.loc[mask], predictions[mask.to_numpy()],
-                )
+        summary = summarize_adaflow_samples(split, predictions, settings.trigger_packet)
         if summary.get("shared_flow_ids_between_modalities") == 0:
             print(
                 "AdaFlow: packet and flow snapshots have no shared Flow IDs; "
                 "reporting sample-level F1 without sequential flow inference."
             )
-        return AdaFlowEvaluation(split, model, features, phases, predictions, summary)
-
-    def run(self, output_dir: Path) -> ModelResult:
-        settings = self.config.adaflow
-        evaluated = self.evaluate()
-        model, selected, phases = evaluated.model, evaluated.features, evaluated.phases
-        macro_f1 = calculate_macro_f1(evaluated.split.y_test, evaluated.predictions)
-        weighted_f1 = calculate_weighted_f1(evaluated.split.y_test, evaluated.predictions)
         resources = estimate_adaflow_resources(
-            TargetProfile.from_config(self.config.target),
-            len(selected), sum(feature.startswith("fl::") for feature in selected),
+            config.target,
+            len(features), sum(feature.startswith("fl::") for feature in features),
             model.tree_.node_count, max(phases),
         )
-        result = ModelResult.from_resources(
-            model="AdaFlow", dataset=self.config.dataset.name,
-            target=self.config.target.name, seed=self.config.seed,
-            macro_f1=macro_f1,
-            weighted_f1=weighted_f1, max_depth=model.get_depth(),
-            num_features=len(selected), test_samples=len(evaluated.split.y_test),
-            num_partitions=1, resources=resources,
-        )
-        nodes = extract_tree_nodes(model, selected)
+        nodes = extract_tree_nodes(model, features)
         for node, values in zip(nodes, model.tree_.value):
             confidence = float(values[0].max() / values[0].sum())
             node["confidence"] = confidence
@@ -166,13 +127,9 @@ class AdaFlow:
                 int(confidence <= settings.determination_threshold)
                 if node["is_leaf"] else None
             )
-        dense = {
-            settings.trigger_packet + index * settings.phase_delta
-            for index in range(settings.num_dense_phases)
-        }
-        payload = {
-            "model": model,
-            "features": selected,
+        dense = settings.dense_phases
+        description = {
+            "features": features,
             "phases": phases,
             "trigger_packet": settings.trigger_packet,
             "determination_threshold": settings.determination_threshold,
@@ -182,16 +139,11 @@ class AdaFlow:
                 "available_fl_phases": list(phases),
                 "missing_dense_phases": sorted(dense - set(phases)),
             },
-            "evaluation": evaluated.summary,
+            "evaluation": summary,
         }
-        save_class_metrics(output_dir / "class_metrics.csv", evaluated.split.y_test, evaluated.predictions)
-        save_model_artifacts(output_dir, result, payload, config=self.config)
-        write_json(
-            output_dir / "adaflow.json",
-            {key: value for key, value in payload.items() if key != "model"},
+        return self._evaluation(
+            split, predictions, resources,
+            max_depth=model.get_depth(), num_features=len(features),
+            model_payload={"model": model, **description},
+            documents={"adaflow.json": description},
         )
-        return result
-
-
-def run_adaflow(config: ExperimentConfig, output_dir: Path) -> ModelResult:
-    return AdaFlow(config).run(output_dir)

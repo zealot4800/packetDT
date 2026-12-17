@@ -12,6 +12,8 @@ import numpy as np
 import pandas as pd
 from sklearn.tree import DecisionTreeClassifier
 
+from .tree import encode_bins, feature_thresholds, leaf_bin_ranges, rows_by_bin_range
+
 
 @dataclass(frozen=True)
 class RangeMarkRule:
@@ -45,83 +47,38 @@ class NetBeaconTreeProgram:
     def compile(
         cls, model: DecisionTreeClassifier, features: list[str], phase: int | str,
     ) -> "NetBeaconTreeProgram":
-        tree = model.tree_
-        if tree.n_features != len(features):
-            raise ValueError("feature count does not match NetBeacon tree")
-        thresholds = tuple(
-            tuple(sorted({float(tree.threshold[node]) for node in range(tree.node_count)
-                          if tree.feature[node] == index}))
-            for index in range(len(features))
-        )
-        threshold_positions = [{value: index for index, value in enumerate(values)} for values in thresholds]
+        thresholds = feature_thresholds(model, len(features))
         rules: list[RangeMarkRule] = []
-        initial = tuple((0, len(values)) for values in thresholds)
-        stack = [(0, initial)]
-        while stack:
-            node, bounds = stack.pop()
-            left = int(tree.children_left[node])
-            right = int(tree.children_right[node])
-            if left == right:
-                votes = tree.value[node][0]
-                label = model.classes_[int(votes.argmax())]
-                marks = [_ternary_mark(lo, hi, len(thresholds[index]))
-                         for index, (lo, hi) in enumerate(bounds)]
-                rules.append(RangeMarkRule(
-                    leaf=node,
-                    lower=tuple(lo for lo, _ in bounds),
-                    upper=tuple(hi for _, hi in bounds),
-                    values=tuple(value for value, _ in marks),
-                    masks=tuple(mask for _, mask in marks),
-                    label=label,
-                    confidence=float(votes.max() / votes.sum()),
-                ))
-                continue
-            index = int(tree.feature[node])
-            split_bin = threshold_positions[index][float(tree.threshold[node])]
-            low, high = bounds[index]
-            if low <= split_bin:
-                branch = list(bounds)
-                branch[index] = (low, min(high, split_bin))
-                stack.append((left, tuple(branch)))
-            if split_bin < high:
-                branch = list(bounds)
-                branch[index] = (max(low, split_bin + 1), high)
-                stack.append((right, tuple(branch)))
+        for leaf, bounds in leaf_bin_ranges(model, thresholds):
+            votes = model.tree_.value[leaf][0]
+            marks = [_ternary_mark(low, high, len(thresholds[index]))
+                     for index, (low, high) in enumerate(bounds)]
+            rules.append(RangeMarkRule(
+                leaf=leaf,
+                lower=tuple(low for low, _ in bounds),
+                upper=tuple(high for _, high in bounds),
+                values=tuple(value for value, _ in marks),
+                masks=tuple(mask for _, mask in marks),
+                label=model.classes_[int(votes.argmax())],
+                confidence=float(votes.max() / votes.sum()),
+            ))
         return cls(phase, tuple(features), thresholds, rules)
 
     @property
-    def feature_table_entries(self) -> int:
-        # The last basis range has a default all-zero mark in the paper.
-        return sum(len(values) for values in self.thresholds)
-
-    @property
     def mark_width_bits(self) -> int:
+        """Range-mark key width; also the feature-table entry count, because the
+        last basis range of each feature has a default all-zero mark."""
         return sum(len(values) for values in self.thresholds)
-
-    def encode_bins(self, X: pd.DataFrame) -> np.ndarray:
-        values = X[list(self.features)].to_numpy(dtype=np.float32, copy=False)
-        codes = np.empty(values.shape, dtype=np.int32)
-        for index, thresholds in enumerate(self.thresholds):
-            codes[:, index] = np.searchsorted(thresholds, values[:, index], side="left")
-        return codes
 
     def predict_with_confidence(self, X: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
-        bins = self.encode_bins(X)
+        bins = encode_bins(X, self.features, self.thresholds)
         labels = np.empty(len(bins), dtype=object)
         confidences = np.zeros(len(bins), dtype=float)
-        matched = np.zeros(len(bins), dtype=bool)
-        for rule in self.rules:
-            selected = np.ones(len(bins), dtype=bool)
-            for index, (low, high) in enumerate(zip(rule.lower, rule.upper)):
-                if low != 0 or high != len(self.thresholds[index]):
-                    selected &= (bins[:, index] >= low) & (bins[:, index] <= high)
-            if np.any(selected & matched):
-                raise AssertionError("NetBeacon model rules overlap")
-            labels[selected] = rule.label
-            confidences[selected] = rule.confidence
-            matched |= selected
-        if not np.all(matched):
-            raise AssertionError("NetBeacon model rules do not cover all samples")
+        ranges = [(rule.lower, rule.upper) for rule in self.rules]
+        for rule, rows in zip(self.rules, rows_by_bin_range(
+                bins, self.thresholds, ranges, "NetBeacon model rules")):
+            labels[rows] = rule.label
+            confidences[rows] = rule.confidence
         return labels, confidences
 
     def mapping_summary(self) -> dict[str, object]:

@@ -1,4 +1,4 @@
-"""Result paths for architecture-specific evaluations."""
+"""Result locations: results/<dataset>/<model>/."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -10,7 +10,5 @@ def results_directory(config: ExperimentConfig) -> Path:
     return Path("results") / config.dataset.name
 
 
-def splidt_results_directory(config: ExperimentConfig) -> Path:
-    """Use one canonical result directory regardless of the search budget."""
-    return results_directory(config) / "splidt"
-
+def model_directory(config: ExperimentConfig, key: str) -> Path:
+    return results_directory(config) / key

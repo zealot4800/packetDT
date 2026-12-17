@@ -1,3 +1,9 @@
+"""Joint tree/state optimization of a PacketDT reference tree.
+
+A mixed-integer program chooses which subtrees to prune and which
+route-equivalent predicate to use at every remaining split, minimizing
+(feature state bits, tree nodes, thresholds, depth) lexicographically.
+"""
 from __future__ import annotations
 
 import copy
@@ -11,6 +17,7 @@ import pandas as pd
 from scipy.optimize import Bounds, LinearConstraint, milp
 from scipy.sparse import coo_matrix
 
+from .packetdt_state import logical_bits_for_states
 from .tree import calculate_macro_f1
 
 
@@ -170,16 +177,17 @@ def _predicate_options(model: Any, values: np.ndarray,
 
 
 def _state_bits(semantics: str, thresholds: list[float]) -> int:
+    """Compact-state width of one feature; mirrors packetdt_state.synthesize_feature_spec."""
     if not thresholds:
         return 0
-    if semantics in {"max", "min", "snapshot"}:
+    if semantics in {"max", "min"}:
         states = len(thresholds) + 1
     else:
         cap = math.floor(max(thresholds)) + 1
         if cap < 0:
             raise ValueError("counter and cumulative thresholds must produce a non-negative cap")
         states = cap + 1
-    return 0 if states == 1 else math.ceil(math.log2(states))
+    return logical_bits_for_states(states)
 
 
 def optimize_tree_milp(
@@ -193,19 +201,15 @@ def optimize_tree_milp(
     fit_floor: float,
     validation_floor: float,
     max_class_change: float,
-    time_limit_seconds: float | None = None,
     deadline: float | None = None,
 ) -> tuple[Any, MilpOptimizationReport]:
-    """Optimize pruning and route-equivalent predicates within optional solver budgets.
+    """Optimize pruning and route-equivalent predicates until an optional deadline.
 
     Macro-F1 is checked exactly outside the linear model. An infeasible pruning
     pattern is excluded with a no-good cut; predicate choices need not be cut
     because every generated replacement preserves sample routing.
     """
     started = time.monotonic()
-    if time_limit_seconds is not None:
-        local_deadline = started + time_limit_seconds
-        deadline = local_deadline if deadline is None else min(deadline, local_deadline)
     linear = _LinearModel()
     solves = rejected = 0
     solver_seconds = validation_seconds = assembly_seconds = 0.0
@@ -317,7 +321,7 @@ def optimize_tree_milp(
             _check_deadline(deadline)
             keys.sort(key=lambda item: item[1])
             feature_semantics = semantics[features[feature]]
-            if feature_semantics in {"max", "min", "snapshot"}:
+            if feature_semantics in {"max", "min"}:
                 selectors = [linear.variable(f"states[{feature},{count}]") for count in range(len(keys) + 1)]
                 linear.constraint({variable: 1 for variable in selectors}, lower=1, upper=1)
                 coefficients = {selectors[count]: count for count in range(len(selectors))}

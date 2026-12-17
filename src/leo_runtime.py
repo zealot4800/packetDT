@@ -118,7 +118,7 @@ class LeoRuntime:
         self.staged_bank = 1 - self.active_bank
 
     def activate(self) -> None:
-        if getattr(self, "staged_bank", None) is None:
+        if self.staged_bank is None:
             raise ValueError("no staged LEO model in the inactive bank")
         self.active_bank = self.staged_bank
         self.staged_bank = None

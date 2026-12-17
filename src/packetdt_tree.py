@@ -1,6 +1,6 @@
 """Mutable decision tree used by PacketDT optimization.
 
-The historical names are re-exported by packetdt.packetdt for saved models.
+Saved PacketDT models pickle `_PacketTree`, so its module and name are stable.
 """
 from __future__ import annotations
 
@@ -11,7 +11,6 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from scipy.sparse import csr_matrix
 
 
 @dataclass
@@ -32,36 +31,27 @@ class _PacketTree:
             value=np.array([[n['counts']] for n in self.nodes]),
         )
 
-    def _paths(self, X: pd.DataFrame) -> list[list[int]]:
-        paths = []
-        for row in X.to_numpy(dtype=np.float32):
-            path = [0]
-            while self.nodes[path[-1]]['feature'] >= 0:
-                node = self.nodes[path[-1]]
-                path.append(node['left'] if float(row[node['feature']]) <= node['threshold'] else node['right'])
-            paths.append(path)
-        return paths
-
-    def predict(self, X: pd.DataFrame) -> np.ndarray:
+    def apply(self, X: pd.DataFrame) -> np.ndarray:
+        """Leaf index of every row, with sklearn's float32 input semantics."""
         values = X.to_numpy(dtype=np.float32).astype(float)
-        predictions = np.empty(len(X), dtype=self.classes_.dtype)
+        leaves = np.zeros(len(X), dtype=np.int64)
         pending = [(0, np.arange(len(X)))]
         while pending:
             node_id, rows = pending.pop()
             node = self.nodes[node_id]
             if node['feature'] < 0:
-                predictions[rows] = self.classes_[np.argmax(node['counts'])]
+                leaves[rows] = node_id
             elif len(rows):
                 left = values[rows, node['feature']] <= node['threshold']
                 pending.append((node['right'], rows[~left]))
                 pending.append((node['left'], rows[left]))
-        return predictions
+        return leaves
 
-    def decision_path(self, X: pd.DataFrame) -> Any:
-        paths = self._paths(X)
-        indices = [index for path in paths for index in path]
-        return csr_matrix((np.ones(len(indices)), indices, np.cumsum([0] + [len(p) for p in paths])),
-                          shape=(len(paths), len(self.nodes)))
+    def predict(self, X: pd.DataFrame) -> np.ndarray:
+        labels = np.empty(len(self.nodes), dtype=self.classes_.dtype)
+        for node_id, node in enumerate(self.nodes):
+            labels[node_id] = self.classes_[np.argmax(node['counts'])]
+        return labels[self.apply(X)]
 
     def get_depth(self) -> int:
         def depth(i: int) -> int:
