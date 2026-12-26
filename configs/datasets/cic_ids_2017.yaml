@@ -123,7 +123,9 @@ packetdt:
   class_weight_powers: [1.0, 0.75, 0.5, 0.25, 0.0]
   ccp_alpha_values: [0.0, 0.000001, 0.00001, 0.0001]
   class_costs: {}
-  max_features: 20
+  # Every value >= 22 offers all 22 PacketDT features (packetdt_state.PACKETDT_FEATURES);
+  # 23 is the value the saved models in results/*/packetdt were trained with.
+  max_features: 23
   max_accuracy_loss: 0.0
   fingerprint_bits: 16
   direction_bits: 1

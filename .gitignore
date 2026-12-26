@@ -22,3 +22,5 @@ src/packetdt.egg-info/*
 *.log
 *.pdf
 R_paper/*
+preprocess/*
+NDataset/*

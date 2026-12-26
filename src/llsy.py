@@ -28,7 +28,7 @@ class IISy(Architecture):
             config.target,
             tuple(len(thresholds) + 1 for thresholds in program.thresholds),
             program.code_widths,
-            len(program.classification_rules),
+            program.classification_rule_count,
         )
         resources.tree_nodes = model.tree_.node_count
         resources.num_thresholds = sum(len(thresholds) for thresholds in program.thresholds)

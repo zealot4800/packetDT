@@ -22,7 +22,7 @@ from .milp import optimize_tree_milp
 from .packetdt_state import (
     FEATURE_SEMANTICS,
     ORIGINAL_FEATURE_STATE_BITS,
-    STATEFUL_FEATURES,
+    PACKETDT_FEATURES,
     CompiledPacketDT,
     state_at_most,
     synthesize_feature_spec,
@@ -155,7 +155,7 @@ class PacketDT(Architecture):
 
     def __init__(
         self, config: ExperimentConfig | None = None, *,
-        candidate_features: tuple[str, ...] = STATEFUL_FEATURES,
+        candidate_features: tuple[str, ...] = PACKETDT_FEATURES,
     ):
         self.config = config
         self.candidate_features = candidate_features
@@ -331,7 +331,7 @@ class PacketDT(Architecture):
             )
         features = payload.get("features")
         if (not isinstance(features, list) or not features
-                or any(feature not in STATEFUL_FEATURES for feature in features)
+                or any(feature not in self.candidate_features for feature in features)
                 or len(set(features)) != len(features)):
             raise ValueError(f"{model_path} has invalid PacketDT features")
         missing = set(features) - set(split.X_test.columns)
@@ -364,6 +364,7 @@ class PacketDT(Architecture):
             "seed": self.config.seed,
             "packetdt": asdict(self.config.packetdt),
             "score_metric": "macro_f1",
+            "candidate_features": list(self.candidate_features),
         }
 
     def _resources(self, model: Any, compiled: CompiledPacketDT) -> ResourceReport:

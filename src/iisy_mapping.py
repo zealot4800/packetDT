@@ -49,37 +49,49 @@ def _prefix_cover(first: int, last: int, width: int) -> list[tuple[int, int]]:
     return result
 
 
+# A leaf needs one ternary rule per combination of its features' prefix
+# covers, so the classification table can grow to tens of millions of rules
+# (CIC-IoT-2023: 82.9M). Past this many the rules are counted, not stored.
+MAX_STORED_RULES = 1_000_000
+
+
 @dataclass
 class IISyProgram:
     features: tuple[str, ...]
     thresholds: tuple[tuple[float, ...], ...]
     code_widths: tuple[int, ...]
     leaf_ranges: list[IISyLeafRange]
+    # Empty when classification_rule_count exceeds MAX_STORED_RULES.
     classification_rules: list[IISyRule]
+    classification_rule_count: int
 
     @classmethod
     def compile(cls, model: DecisionTreeClassifier, features: list[str]) -> "IISyProgram":
         thresholds = feature_thresholds(model, len(features))
         widths = tuple(max(1, math.ceil(math.log2(len(values) + 1))) for values in thresholds)
         leaves: list[IISyLeafRange] = []
-        rules: list[IISyRule] = []
+        leaf_covers: list[list[list[tuple[int, int]]]] = []
         for leaf, bounds in leaf_bin_ranges(model, thresholds):
             label = model.classes_[model.tree_.value[leaf][0].argmax()]
             leaves.append(IISyLeafRange(
                 leaf, tuple(low for low, _ in bounds), tuple(high for _, high in bounds), label))
-            covers = [
+            leaf_covers.append([
                 [(0, 0)] if low == 0 and high == len(thresholds[index])
                 else _prefix_cover(low, high, width)
                 for index, ((low, high), width) in enumerate(zip(bounds, widths))
-            ]
-            for combination in itertools.product(*covers):
-                rules.append(IISyRule(
-                    leaf,
-                    tuple(code for code, _ in combination),
-                    tuple(mask for _, mask in combination),
-                    label,
-                ))
-        return cls(tuple(features), thresholds, widths, leaves, rules)
+            ])
+        count = sum(math.prod(len(cover) for cover in covers) for covers in leaf_covers)
+        rules: list[IISyRule] = []
+        if count <= MAX_STORED_RULES:
+            for leaf_range, covers in zip(leaves, leaf_covers):
+                for combination in itertools.product(*covers):
+                    rules.append(IISyRule(
+                        leaf_range.leaf,
+                        tuple(code for code, _ in combination),
+                        tuple(mask for _, mask in combination),
+                        leaf_range.label,
+                    ))
+        return cls(tuple(features), thresholds, widths, leaves, rules, count)
 
     def predict(self, X: pd.DataFrame) -> np.ndarray:
         bins = encode_bins(X, self.features, self.thresholds)
@@ -91,7 +103,7 @@ class IISyProgram:
         return predictions
 
     def mapping_summary(self) -> dict[str, object]:
-        return {
+        summary = {
             "features": [
                 {"name": feature, "thresholds": list(thresholds),
                  "code_width_bits": width, "logical_ranges": len(thresholds) + 1}
@@ -99,7 +111,7 @@ class IISyProgram:
             ],
             "feature_tables": len(self.features),
             "feature_table_logical_entries": sum(len(values) + 1 for values in self.thresholds),
-            "classification_table_rules": len(self.classification_rules),
+            "classification_table_rules": self.classification_rule_count,
             "classification_rules": [
                 {"leaf": rule.leaf, "codes": rule.codes, "masks": rule.masks,
                  "label": str(rule.label)}
@@ -107,3 +119,8 @@ class IISyProgram:
             ],
             "status": "offline ternary-code mapping; no IIsy P4 or feature extractor",
         }
+        if len(self.classification_rules) != self.classification_rule_count:
+            summary["classification_rules_omitted"] = (
+                f"{self.classification_rule_count} rules exceed the {MAX_STORED_RULES} that are "
+                "stored; the count is exact")
+        return summary

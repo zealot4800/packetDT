@@ -17,7 +17,7 @@ import pandas as pd
 from scipy.optimize import Bounds, LinearConstraint, milp
 from scipy.sparse import coo_matrix
 
-from .packetdt_state import logical_bits_for_states
+from .packetdt_state import REGION_SEMANTICS, logical_bits_for_states
 from .tree import calculate_macro_f1
 
 
@@ -178,9 +178,9 @@ def _predicate_options(model: Any, values: np.ndarray,
 
 def _state_bits(semantics: str, thresholds: list[float]) -> int:
     """Compact-state width of one feature; mirrors packetdt_state.synthesize_feature_spec."""
-    if not thresholds:
+    if not thresholds or semantics == "stateless":
         return 0
-    if semantics in {"max", "min"}:
+    if semantics in REGION_SEMANTICS:
         states = len(thresholds) + 1
     else:
         cap = math.floor(max(thresholds)) + 1
@@ -321,7 +321,7 @@ def optimize_tree_milp(
             _check_deadline(deadline)
             keys.sort(key=lambda item: item[1])
             feature_semantics = semantics[features[feature]]
-            if feature_semantics in {"max", "min"}:
+            if feature_semantics in REGION_SEMANTICS:
                 selectors = [linear.variable(f"states[{feature},{count}]") for count in range(len(keys) + 1)]
                 linear.constraint({variable: 1 for variable in selectors}, lower=1, upper=1)
                 coefficients = {selectors[count]: count for count in range(len(selectors))}

@@ -54,6 +54,21 @@ FEATURE_SEMANTICS = {
 }
 STATEFUL_FEATURES = tuple(FEATURE_SEMANTICS)
 
+# PacketDT also offers these two (from 2026-12-18; they matched or raised
+# macro-F1 and flow capacity on all four datasets). "stateless" is recomputed
+# from every packet: Dst Port is the responder port, found from the stored
+# direction bit and the headers, so no flow stores it. Fwd Seg Size Min is a
+# stored minimum like the other minima.
+EXTRA_FEATURE_SEMANTICS = {
+    "Dst Port": "stateless",
+    "Fwd Seg Size Min": "min",
+}
+PACKETDT_FEATURES = STATEFUL_FEATURES + tuple(EXTRA_FEATURE_SEMANTICS)
+FEATURE_SEMANTICS = {**FEATURE_SEMANTICS, **EXTRA_FEATURE_SEMANTICS}
+
+# Semantics whose compact state is a threshold-region index.
+REGION_SEMANTICS = frozenset({"max", "min", "stateless"})
+
 SEMANTICS_VERSION = 2
 ORIGINAL_FEATURE_STATE_BITS = 16
 STATE_LAYOUT_VERSION = 2
@@ -113,7 +128,7 @@ class CompiledPacketDT:
             width = spec.logical_bits
             fields.append({
                 "name": feature,
-                "role": "feature_state",
+                "role": "packet_derived" if spec.semantics == "stateless" else "feature_state",
                 "feature": feature,
                 "representation": spec.representation,
                 "offset": offset,
@@ -229,12 +244,13 @@ def synthesize_feature_spec(feature: str, thresholds: Iterable[float]) -> Featur
     if not ordered:
         raise ValueError(f"cannot synthesize PacketDT state for {feature!r} without tree thresholds")
     semantics = FEATURE_SEMANTICS[feature]
-    if semantics in {"max", "min"}:
-        # An extremum only needs the threshold region it currently lies in.
+    if semantics in REGION_SEMANTICS:
+        # An extremum only needs the threshold region it currently lies in. A
+        # stateless feature is recomputed from each packet: no flow stores it.
         state_count = len(ordered) + 1
+        bits = 0 if semantics == "stateless" else logical_bits_for_states(state_count)
         return FeatureStateSpec(
-            feature, semantics, "threshold_region", ordered,
-            logical_bits_for_states(state_count), state_count, None,
+            feature, semantics, "threshold_region", ordered, bits, state_count, None,
         )
     # Counters and sums saturate just above the largest threshold.
     cap = math.floor(max(ordered)) + 1
